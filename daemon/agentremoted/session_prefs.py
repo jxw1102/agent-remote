@@ -78,7 +78,7 @@ class SessionPrefs:
             if not isinstance(key, str) or not isinstance(entry, dict):
                 continue
             row = self._row(entry)
-            if row["model"] or row["effort"]:
+            if row["model"] or row["effort"] or row["kind"] == "coordinator":
                 clean[key] = row
         with self._lock:
             self._pins = clean
@@ -86,6 +86,8 @@ class SessionPrefs:
     @staticmethod
     def _row(entry: dict) -> dict:
         return {
+            "kind": "coordinator" if entry.get("kind") == "coordinator" else "session",
+            "coordinator_key": str(entry.get("coordinator_key") or "")[:80],
             "model": normalize(entry.get("model")),
             "effort": normalize(entry.get("effort")),
             "provider": str(entry.get("provider") or "")[:40],
@@ -124,6 +126,26 @@ class SessionPrefs:
             return {"model": entry.get("model", ""),
                     "effort": entry.get("effort", "")}
 
+    def kind(self, key):
+        with self._lock:
+            return (self._pins.get(str(key)) or {}).get("kind", "session")
+
+    def coordinator_key(self, key):
+        with self._lock:
+            return (self._pins.get(str(key)) or {}).get("coordinator_key", "")
+
+    def has_coordinator(self, key):
+        with self._lock:
+            return bool(key) and any(e.get("coordinator_key") == key and e.get("kind") == "coordinator"
+                                     for e in self._pins.values())
+
+    def set_coordinator(self, session_id, key):
+        with self._lock:
+            entry = dict(self._pins.get(session_id) or {"model": "", "effort": ""})
+            entry.update(kind="coordinator", coordinator_key=key, at=time.time())
+            self._pins[session_id] = entry
+            self._save_locked()
+
     def model(self, key: str) -> str:
         return self.get(key)["model"]
 
@@ -150,7 +172,7 @@ class SessionPrefs:
             if provider:
                 entry["provider"] = str(provider)[:40]
             entry["at"] = time.time()
-            if entry["model"] or entry["effort"]:
+            if entry["model"] or entry["effort"] or entry.get("kind") == "coordinator":
                 self._pins[k] = entry
             else:
                 # Back to "whatever the harness picks": no row at all, so the

@@ -14,6 +14,8 @@ import os
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -33,7 +35,8 @@ from agentremoted import providers as providers_mod               # noqa: E402
 from agentremoted.providers.copilot import (                      # noqa: E402
     CopilotRunner, CopilotStore, parse_workspace_yaml, usage_buckets)
 from agentremoted.providers.copilot_interactive import (          # noqa: E402
-    pane_busy, pane_ready, pane_trust_dialog)
+    CopilotInteractiveManager, permission_panel, pane_busy, pane_ready, pane_trust_dialog)
+from agentremoted.providers.codex_interactive import _Tui
 
 failures = []
 
@@ -283,6 +286,62 @@ def main():
     check("idle composer is ready", pane_ready(idle) and not pane_busy(idle))
     check("working pane is busy", pane_busy(busy))
     check("empty pane is neither", not pane_ready("") and not pane_busy(""))
+
+    print("interactive launch contract")
+    manager = object.__new__(CopilotInteractiveManager)
+    manager.config, manager.runner = cfg, runner
+    launch_module = "agentremoted.providers.copilot_interactive"
+    for effort in ("", "default", "high"):
+        tui = _Tui("cop-test", wk)
+        with patch.object(manager, "_tmux", return_value=SimpleNamespace(returncode=0)) as tmux, \
+                patch.object(manager, "_pane_text", return_value=idle), \
+                patch.object(manager, "_events_for", return_value=""), \
+                patch(launch_module + ".ensure_tmux_server"), \
+                patch(launch_module + ".time.sleep"):
+            error = manager._launch(tui, "", "claude-sonnet-5", effort)
+        command = tmux.call_args.args[-1]
+        check("interactive starts with effort %r" % effort, error == "" and tui.spawned)
+        check("interactive effort CLI flag %r" % effort,
+              ("--reasoning-effort high" in command) if effort == "high"
+              else "--reasoning-effort" not in command, command)
+
+    print("permission dialogs")
+    dialog = """│ Allow path access
+│ Read a file
+│ /tmp/example.txt
+│ Do you want to allow this?
+│ ❯ 1. Yes
+│   2. Yes, and remember this path for this session
+│   3. No (Esc)
+│ ↑/↓ to navigate · enter to select · esc to cancel
+╰────────────────╯
+"""
+    panel = permission_panel(dialog)
+    check("path permission context and choices", panel and len(panel["options"]) == 3
+          and "/tmp/example.txt" in panel["question"] and panel["selected"] == 0)
+    check("URL approval", bool(permission_panel(dialog.replace("Allow path access", "Allow URL access"))))
+    check("answered scrollback ignored", not permission_panel(dialog + "\n❯\n / commands"))
+    check("idle and prose ignored", not permission_panel(idle) and not permission_panel("Allow path access"))
+    check("trust picker not composer", not permission_panel(trust))
+    fake_job = SimpleNamespace(status="running", set_phase=lambda *a: None)
+    fake_job.request_question = lambda *a, **k: [[panel["options"][1]["label"]]]
+    with patch.object(manager, "_pane_text", return_value=dialog), \
+            patch.object(manager, "_tmux") as keys:
+        manager._answer_permission_panel(fake_job, tui, panel)
+        check("client choice drives arrows and enter", keys.call_args.args[-2:] == ("Down", "Enter"))
+    fake_job.request_question = lambda *a, **k: None
+    with patch.object(manager, "_pane_text", return_value=dialog), \
+            patch.object(manager, "_tmux") as keys:
+        manager._answer_permission_panel(fake_job, tui, panel)
+        check("cancel declines", keys.call_args.args[-1] == "Escape")
+    with patch.object(manager, "_pane_text", return_value=idle), \
+            patch.object(manager, "_tmux") as keys:
+        manager._answer_permission_panel(fake_job, tui, panel)
+        check("host answered dialog receives no keys", not keys.called)
+    with patch.object(manager, "_pane_text", return_value=dialog.replace("/tmp/example.txt", "/tmp/other")), \
+            patch.object(manager, "_tmux") as keys:
+        manager._answer_permission_panel(fake_job, tui, panel)
+        check("replacement dialog receives no keys", not keys.called)
 
     usage_srv.shutdown()
     print()

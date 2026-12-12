@@ -1,0 +1,12 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+const source = await readFile(new URL('../src/session-images.js', import.meta.url), 'utf8');
+const { linkedSessionImages } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+assert.equal(linkedSessionImages('![shot](/work/a.png)', '/work')[0].legacyPath, '/work/a.png');
+assert.equal(linkedSessionImages('[shot](<file:///work/my%20shot.jpg>)', '/work')[0].name, 'my shot.jpg');
+assert.equal(linkedSessionImages('![shot](./out/screen.png)', '/work')[0].legacyPath, '/work/out/screen.png');
+assert.deepEqual(linkedSessionImages('![shot](https://other.example/a.png) ![shot](//other/a.png)'), []);
+assert.deepEqual(linkedSessionImages('```md\n![example](/work/a.png)\n```'), []);
+assert.equal(linkedSessionImages('![a](/work/a.png) [again](/work/a.png)').length, 1);
+assert.deepEqual(linkedSessionImages('[not an image](/work/a.svg)'), []);
+console.log('PASS: inline images work with linked-file daemons; remote URLs, SVG and code examples stay out.');

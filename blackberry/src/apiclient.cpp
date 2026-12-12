@@ -1,3 +1,6 @@
+#include "workshopssl.hpp"
+#include "workshopca.hpp"
+#include "workshop.hpp"
 #include "apiclient.hpp"
 
 #include <bb/cascades/Application>
@@ -19,8 +22,13 @@
 #include <QColor>
 #include <QDateTime>
 #include <QDir>
+#include <QBuffer>
+#include <QImageReader>
+#include <QImage>
 #include <QFile>
 #include <QFileInfo>
+#include <QNetworkCookie>
+#include <QNetworkCookieJar>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRegExp>
@@ -28,6 +36,8 @@
 #include <QStringList>
 #include <QUrl>
 #include <QUuid>
+#include <QCryptographicHash>
+#include <openssl/rand.h>
 #include <bb/device/DisplayInfo>
 
 #include "brand.hpp"
@@ -510,7 +520,23 @@ ApiClient::ApiClient(QObject *parent)
         applyTextScale();
     }
     m_dropLocalDir = dropDownloadDir();
+    m_promptAckRev = 0;
+    m_workshop = new Workshop(this, &m_nam, this);
+    connect(m_workshop, SIGNAL(attachmentReady(QString)), this, SLOT(onWorkshopAttachment(QString)));
+    m_loggedIn = false;
+    m_deviceTestBusy = false;
+    m_deviceConnected = false;
+    m_downloadBusy = false;
+    m_loginReply = 0;
+    m_ssh = 0;
+    m_sshStop = false;
+    m_artifactFile = 0;
+    m_localPolls = 0;
+    m_localAck = false;
     loadProfiles();
+#if defined(VARIANT_WORKSHOP)
+    restoreWorkshopSession();
+#endif
 
     QSettings settings(BRAND_SETTINGS_ORG, BRAND_SETTINGS_APP);
     // Both brands default to the interactive host TUI now. Installs made
@@ -548,15 +574,24 @@ ApiClient::ApiClient(QObject *parent)
     m_focusMode = settings.value("focusMode", false).toBool();
     m_capFocus = false;
     m_capShare = false;
+    m_capSessionOptions = false;
     m_ledCues = settings.value("ledCues", true).toBool();
     m_chime->setSoundEnabled(m_soundCues);
     m_chime->setLedEnabled(m_ledCues);
 
+    workshopInstallPublicRoot();
     installSocks10808Factory(&m_nam);
+#if defined(VARIANT_WORKSHOP)
+    connect(&m_nam,SIGNAL(sslErrors(QNetworkReply*,QList<QSslError>)),this,SLOT(onWorkshopSslErrors(QNetworkReply*,QList<QSslError>)));
+#endif
 
     connect(&m_nam, SIGNAL(finished(QNetworkReply*)),
             this, SLOT(onFinished(QNetworkReply*)));
 
+    m_coordinatorRev = 0;
+    m_coordinatorInFlight = false;
+    m_coordinatorTimer.setInterval(3000);
+    connect(&m_coordinatorTimer, SIGNAL(timeout()), this, SLOT(pollCoordinatorTasks()));
     m_pollTimer.setInterval(POLL_INTERVAL_MS);
     connect(&m_pollTimer, SIGNAL(timeout()), this, SLOT(pollJob()));
 
@@ -613,7 +648,13 @@ bool ApiClient::isUnified() const
 // daemon fronts; the compile-time name is only the pre-ping fallback.
 QString ApiClient::agentName() const
 {
+#if defined(VARIANT_WORKSHOP)
+    return QLatin1String("The agent");
+#endif
 #ifdef VARIANT_UNIFIED
+    const QString remoteLabel = paletteColor(themeProvider(), "label", QString());
+    if (!remoteLabel.isEmpty())
+        return remoteLabel;
     if (m_provider == QLatin1String("claude"))
         return QLatin1String("Claude");
     if (m_provider == QLatin1String("grok"))
@@ -658,6 +699,16 @@ QString ApiClient::paletteColor(const QString &provider,
             return value;
     }
     return fallback;
+}
+
+QString ApiClient::providerLabel(const QString &provider) const
+{
+    QString fallback = provider;
+    if (provider == QLatin1String("claude")) fallback = QLatin1String("Claude");
+    else if (provider == QLatin1String("codebuddy")) fallback = QLatin1String("CodeBuddy");
+    else if (provider == QLatin1String("deepseek")) fallback = QLatin1String("DeepSeek");
+    else if (!fallback.isEmpty()) fallback[0] = fallback.at(0).toUpper();
+    return paletteColor(provider, "label", fallback);
 }
 
 QString ApiClient::providerAccent(const QString &provider) const
@@ -1017,6 +1068,9 @@ QString ApiClient::themeMetaThought() const
 // working"), not the raw model id ("grok-4.5 is working").
 QString ApiClient::statusActor() const
 {
+#if defined(VARIANT_WORKSHOP)
+    return QLatin1String("The agent");
+#endif
     if (m_sessionProvider == QLatin1String("claude"))
         return QLatin1String("Claude");
     if (m_sessionProvider == QLatin1String("grok"))
@@ -1072,6 +1126,24 @@ int ApiClient::pendingQueueSize() const
 void ApiClient::loadProfiles()
 {
     QSettings settings(BRAND_SETTINGS_ORG, BRAND_SETTINGS_APP);
+#if defined(VARIANT_WORKSHOP)
+    // Workshop has one service. Never migrate a user-selected host or its cookie.
+    const QString fixedOrigin = QLatin1String(BRAND_DEFAULT_URL);
+    if (normalizeBaseUrl(settings.value("baseUrl").toString()) != fixedOrigin)
+        settings.remove("session");
+    m_profiles.clear();
+    QVariantMap fixedProfile;
+    fixedProfile["name"] = QLatin1String("Workshop");
+    fixedProfile["baseUrl"] = fixedOrigin;
+    fixedProfile["token"] = QString();
+    m_profiles.append(fixedProfile);
+    m_activeProfile = 0;
+    m_baseUrl = fixedOrigin;
+    m_token.clear();
+    m_provider.clear();
+    persistProfiles();
+    return;
+#endif
     QString raw = settings.value("profiles").toString();
     if (!raw.isEmpty()) {
         bb::data::JsonDataAccess jda;
@@ -1105,6 +1177,7 @@ void ApiClient::loadProfiles()
     QVariantMap active = m_profiles.at(m_activeProfile).toMap();
     m_baseUrl = normalizeBaseUrl(active.value("baseUrl").toString());
     m_token = active.value("token").toString().trimmed();
+
     // Cached from the last ping; "" until a daemon has ever answered.
     m_provider = active.value("provider").toString();
 }
@@ -1187,6 +1260,7 @@ void ApiClient::applyActiveProfile(bool resetState)
         m_models.clear();
         m_efforts.clear();
         m_sessionModel.clear();
+        m_sessionModelPinned.clear();
         emit capsChanged();
 
 #ifdef VARIANT_UNIFIED
@@ -1215,6 +1289,10 @@ void ApiClient::applyActiveProfile(bool resetState)
 void ApiClient::saveProfile(int index, const QString &name,
                             const QString &baseUrl, const QString &token)
 {
+#if defined(VARIANT_WORKSHOP)
+    Q_UNUSED(index); Q_UNUSED(name); Q_UNUSED(baseUrl); Q_UNUSED(token);
+    return;
+#endif
     QVariantMap profile;
     profile["name"] = name.trimmed().isEmpty() ? tr("Profile %1").arg(m_profiles.size() + 1)
                                                : name.trimmed();
@@ -1243,6 +1321,10 @@ void ApiClient::saveProfile(int index, const QString &name,
 
 void ApiClient::deleteProfile(int index)
 {
+#if defined(VARIANT_WORKSHOP)
+    Q_UNUSED(index);
+    return;
+#endif
     if (index < 0 || index >= m_profiles.size())
         return;
     m_profiles.removeAt(index);
@@ -1262,6 +1344,10 @@ void ApiClient::deleteProfile(int index)
 
 void ApiClient::activateProfile(int index)
 {
+#if defined(VARIANT_WORKSHOP)
+    Q_UNUSED(index);
+    return;
+#endif
     if (index < 0 || index >= m_profiles.size() || index == m_activeProfile)
         return;
     m_activeProfile = index;
@@ -1274,6 +1360,10 @@ void ApiClient::activateProfile(int index)
 
 void ApiClient::switchProfile(int index)
 {
+#if defined(VARIANT_WORKSHOP)
+    Q_UNUSED(index);
+    return;
+#endif
 #ifndef VARIANT_UNIFIED
     // Single-provider variants: the list is single-daemon, so a switch IS
     // the full reset.
@@ -1310,6 +1400,7 @@ void ApiClient::switchProfile(int index)
     m_currentSessionId.clear();
     m_sessionCwd.clear();
     m_sessionModel.clear();
+    m_sessionModelPinned.clear();
     emit currentSessionChanged();
     m_messages.clear();
     m_earliestOffset = 0;
@@ -1345,12 +1436,13 @@ void ApiClient::openSessionRow(int profileIndex, const QString &sessionId)
     // switching reloads m_sessions and can wipe the row we came from,
     // leaving m_sessionProvider empty so Session sheet falls back to the
     // multi-host union (effort picker etc. looks like Grok).
-    QString rowProvider, rowModel, rowCwd;
+    QString rowProvider, rowModel, rowModelPinned, rowCwd;
     for (int i = 0; i < m_sessions.size(); ++i) {
         QVariantMap s = m_sessions.at(i).toMap();
         if (s.value("id").toString() == sessionId) {
             rowProvider = s.value("provider").toString().trimmed().toLower();
             rowModel = s.value("model").toString();
+            rowModelPinned = s.value("model_pinned").toString();
             rowCwd = s.value("cwd").toString();
             break;
         }
@@ -1362,6 +1454,7 @@ void ApiClient::openSessionRow(int profileIndex, const QString &sessionId)
         m_sessionProvider = rowProvider;
         if (!rowModel.isEmpty())
             m_sessionModel = rowModel;
+        m_sessionModelPinned = rowModelPinned;
         if (!rowCwd.isEmpty())
             m_sessionCwd = rowCwd;
         applyProviderTheme();
@@ -1583,9 +1676,14 @@ QObject *ApiClient::createPageFromAsset(const QString &asset)
     return 0;
 }
 
+QObject *ApiClient::createWorkshopPage()
+{
+    return workshopApp() ? createPageFromAsset("asset:///WorkshopAuxPage.qml") : 0;
+}
+
 QObject *ApiClient::createTranscriptPage()
 {
-    return createPageFromAsset("asset:///TranscriptPage.qml");
+    return createPageFromAsset(m_sessionKind == QLatin1String("coordinator") ? "asset:///CoordinatorPage.qml" : "asset:///TranscriptPage.qml");
 }
 
 QObject *ApiClient::createProjectsPage()
@@ -1730,6 +1828,34 @@ void ApiClient::setPermissionMode(const QString &mode)
     emit currentSessionChanged();
 }
 
+/**
+ * What the OPEN session's next turn runs on.
+ *
+ * In order of how much each answer knows: a model pinned to this session
+ * (from any client), the model its transcript says it last ran on, and only
+ * then the app-wide override — which is all a session that has never run,
+ * or an older daemon, can offer. A session may report a model the harness no
+ * longer lists; it is still the model that session runs on.
+ */
+QString ApiClient::sessionModelEffective() const
+{
+    const QString pinned = m_sessionModelPinned.trimmed();
+    if (!pinned.isEmpty() && pinned != QLatin1String("default"))
+        return pinned;
+    const QString ran = m_sessionModel.trimmed();
+    if (!ran.isEmpty() && ran != QLatin1String("default")
+            && ran != QLatin1String("interactive"))
+        return ran;
+    return m_modelOverride;
+}
+
+/**
+ * The app-wide model: the one a NEW session starts on.
+ *
+ * This is no longer what an open session runs on — see pinSessionModel().
+ * It stays app-wide because a session that does not exist yet has nothing
+ * to hang a model on.
+ */
 void ApiClient::setModelOverride(const QString &model)
 {
     QString m = model.trimmed();
@@ -1742,6 +1868,38 @@ void ApiClient::setModelOverride(const QString &model)
     settings.setValue("modelOverride", m_modelOverride);
     settings.sync();
     emit settingsChanged();
+}
+
+/**
+ * Pick the model for the OPEN session.
+ *
+ * On a daemon that can hold one (>= 2.27) this pins the model to THAT
+ * session and leaves every other one alone — which is the whole point: the
+ * app used to keep a single pick and apply it to whichever session you
+ * happened to be reading. With no session open, or against an older daemon,
+ * it falls back to the app-wide default it has always been.
+ */
+void ApiClient::pinSessionModel(const QString &model)
+{
+    QString m = model.trimmed();
+    if (m.isEmpty())
+        m = "default";
+    if (!m_capSessionOptions || m_currentSessionId.isEmpty()) {
+        setModelOverride(m);
+        return;
+    }
+    const QString pin = (m == QLatin1String("default")) ? QString() : m;
+    if (pin == m_sessionModelPinned)
+        return;
+    // Optimistic: the picker must not sit on the old value while the POST
+    // flies. The daemon's reply is authoritative (it normalises "default"
+    // to "no pin") and lands in the "sessionoptions" branch of onFinished.
+    m_sessionModelPinned = pin;
+    emit currentSessionChanged();
+    QVariantMap body;
+    body["model"] = pin;
+    post(QString("/api/sessions/%1/options").arg(m_currentSessionId),
+         body, "sessionoptions");
 }
 
 void ApiClient::setAutoOpenDownloads(bool on)
@@ -1939,7 +2097,43 @@ QNetworkReply *ApiClient::post(const QString &path, const QVariantMap &body,
     QByteArray payload;
     jda.saveToBuffer(body, &payload);
 
+    QString pendingFingerprint;
+    QString pendingKey;
+#if defined(VARIANT_WORKSHOP)
+    if (kind == QLatin1String("continue") || kind == QLatin1String("queue")) {
+        // Persist the key before sending. An unchanged user retry after an ambiguous timeout
+        // reuses it; there is deliberately no automatic prompt resend.
+        pendingFingerprint = QString::fromLatin1(QCryptographicHash::hash(
+            m_baseUrl.toUtf8() + path.toUtf8() + payload, QCryptographicHash::Sha1).toHex());
+        QSettings settings(BRAND_SETTINGS_ORG, BRAND_SETTINGS_APP);
+        const QString storage = "workshop/pending/" + pendingFingerprint;
+        pendingKey = settings.value(storage).toString();
+        if (pendingKey.isEmpty()) {
+            unsigned char random[16];
+            if (RAND_bytes(random, sizeof(random)) != 1)
+                qFatal("Unable to generate a secure Workshop request identity");
+            pendingKey = "ws-" + QString::fromLatin1(QByteArray(reinterpret_cast<char*>(random), sizeof(random)).toHex());
+            settings.setValue(storage, pendingKey);
+            settings.sync();
+            if (settings.status() != QSettings::NoError)
+                qFatal("Unable to persist the Workshop request identity");
+        }
+        request.setRawHeader("Idempotency-Key", pendingKey.toLatin1());
+    }
+#endif
+    if (m_activeProfile >= 0 && m_activeProfile < m_profiles.size()
+            && m_profiles.at(m_activeProfile).toMap().value("caps").toMap()
+                .value("attachment_compression").toBool() && payload.size() >= 8192) {
+        const QByteArray compressed = qCompress(payload, 3).mid(4);
+        if (compressed.size() < payload.size() * 0.9) {
+            payload = compressed;
+            request.setRawHeader("Content-Encoding", "deflate");
+        }
+    }
     QNetworkReply *reply = m_nam.post(request, payload);
+    reply->setProperty("pendingFingerprint", pendingFingerprint);
+    reply->setProperty("pendingKey", pendingKey);
+    reply->setProperty("submittedPrompt", body.value("prompt").toString());
     reply->setProperty("kind", kind);
     QTimer::singleShot(REQUEST_TIMEOUT_MS, reply, SLOT(abort()));
     return reply;
@@ -1968,6 +2162,13 @@ static QString shortSpan(double seconds)
 QString ApiClient::httpErrorText(int httpStatus, const QVariant &data, bool parseOk,
                                  const QString &networkError) const
 {
+#if defined(VARIANT_WORKSHOP)
+    Q_UNUSED(data); Q_UNUSED(parseOk); Q_UNUSED(networkError);
+    if (httpStatus == 401) return tr("Sign in again to continue.");
+    if (httpStatus == 402) return tr("Not enough credits. Add credits to continue.");
+    if (httpStatus == 403) return tr("This action is unavailable for your account.");
+    return tr("Could not reach Workshop. Please try again.");
+#endif
     if (httpStatus == 401)
         return tr("Auth failed - check the token in Settings");
     QString message = networkError;
@@ -2172,28 +2373,140 @@ static QVariantMap userLiveItem(const QString &text)
 
 // A gap separates messages; the user prompt stands out via the QML chevron
 // + dark well (desktop chat-bar style, no timestamp).
+// Images in older daemons arrive as ordinary Markdown links / img blocks.
+// Fetch them through the authenticated session file endpoint, never a remote URL.
+static QString inlineImagePath(QString raw, const QString &cwd)
+{
+    raw = raw.trimmed();
+    if (raw.startsWith(QLatin1Char('<'))) raw = raw.mid(1).section(QLatin1Char('>'), 0, 0);
+    else raw.remove(QRegExp("\\s+[\"'].*$"));
+    raw = QUrl::fromPercentEncoding(raw.toUtf8());
+    if (raw.startsWith(QLatin1String("sandbox:"))) raw = raw.mid(8);
+    if (raw.startsWith(QLatin1String("file://"))) raw = raw.mid(7);
+    if (raw.contains(QLatin1String("://")) || raw.startsWith(QLatin1String("//"))) return QString();
+    raw.remove(QRegExp("(?:#L[0-9]+(?:-L?[0-9]+)?|:[0-9]+(?::[0-9]+)?)$"));
+    QRegExp suffix("\\.(png|jpe?g|gif|webp|bmp)$", Qt::CaseInsensitive);
+    if (suffix.indexIn(raw) < 0) return QString();
+    if (QDir::isRelativePath(raw)) {
+        if (cwd.isEmpty()) return QString();
+        raw = QDir(cwd).absoluteFilePath(raw);
+    }
+    return QDir::cleanPath(raw);
+}
+
+QVariantMap ApiClient::sessionImageItem(const QVariantMap &image)
+{
+    const QString id = image.value("id").toString();
+    const QString cacheKey = QString::fromLatin1(QCryptographicHash::hash(
+                (m_baseUrl + QLatin1String("/") + id).toUtf8(), QCryptographicHash::Sha1).toHex());
+    const QString dir = QDir::homePath() + QLatin1String("/data/session-images");
+    QDir().mkpath(dir);
+    const QString preview = dir + QLatin1String("/") + cacheKey + QLatin1String(".png");
+    const QString original = dir + QLatin1String("/") + cacheKey + QLatin1String(".original");
+    QVariantMap item = blockItem("sessionimage", image.value("caption").toString(), QString(), false);
+    item["imageId"] = id;
+    item["imageKey"] = cacheKey;
+    item["imageData"] = image;
+    item["imageName"] = image.value("name");
+    item["imageWidth"] = image.value("width");
+    item["imageHeight"] = image.value("height");
+    item["imageOriginal"] = original;
+    item["imgPath"] = QFile::exists(preview) ? QUrl::fromLocalFile(preview).toString() : QString();
+    if (QFile::exists(preview) && item.value("imageWidth").toInt() <= 0) {
+        const QSize size = QImageReader(preview).size();
+        item["imageWidth"] = size.width();
+        item["imageHeight"] = size.height();
+    }
+    item["imageError"] = m_imageFailures.value(cacheKey);
+    if (!QFile::exists(preview) && !m_imageRequests.contains(cacheKey) && !m_imageFailures.contains(cacheKey)) {
+        m_imageRequests.insert(cacheKey);
+        QString path = QLatin1String("/api/sessions/") + m_currentSessionId;
+        if (image.value("legacy").toBool())
+            path += QLatin1String("/file?path=") + QString::fromLatin1(QUrl::toPercentEncoding(image.value("path").toString()));
+        else path += QLatin1String("/images/") + id;
+        QNetworkReply *reply = get(path, QLatin1String("sessionimage"));
+        reply->setProperty("imageKey", cacheKey);
+        reply->setProperty("imageId", id);
+        reply->setProperty("sid", m_currentSessionId);
+        reply->setProperty("imagePreview", preview);
+        reply->setProperty("imageOriginal", original);
+    }
+    return item;
+}
+
+void ApiClient::retrySessionImage(const QString &imageId)
+{
+    for (int i = 0; i < m_messages.size(); ++i) {
+        const QVariantMap old = m_messages.at(i).toMap();
+        if (old.value("kind").toString() != QLatin1String("sessionimage")
+                || old.value("imageId").toString() != imageId) continue;
+        m_imageFailures.remove(old.value("imageKey").toString());
+        const QVariantMap item = sessionImageItem(old.value("imageData").toMap());
+        m_messages.replace(i, item);
+        publishStepEdit(QLatin1String("replace"), i, item);
+    }
+}
+
 void ApiClient::appendMessageItemsFor(QVariantList &out, const QVariantMap &m)
 {
-    QString role = m.value("role").toString();
-    if (!out.isEmpty())
-        out.append(blockItem("gap", QString(), QString(), false));
-
-    QVariantList blocks = m.value("blocks").toList();
-    if (!blocks.isEmpty()) {
-        appendRenderedBlocks(out, blocks, false);
-    } else if (!m.value("text").toString().isEmpty()) {
-        // Older daemon without a renderer: plain text block
+    const QString role = m.value("role").toString();
+    if (!out.isEmpty()) out.append(blockItem("gap", QString(), QString(), false));
+    const QVariantList blocks = m.value("blocks").toList();
+    QVariantList images = m.value("images").toList();
+    if (role == QLatin1String("assistant") && !m.contains("images")) {
         QString text = m.value("text").toString();
-        if (role == "user")
-            out.append(blockItem("user", text, QString(), false));
-        else
-            out.append(blockItem("p", text, QString(), false));
+        QRegExp fenced("```[^\\n]*\\n.*```|~~~[^\\n]*\\n.*~~~");
+        fenced.setMinimal(true);
+        text.remove(fenced);
+        QRegExp link("!?\\[([^\\]\\n]*)\\]\\(\\s*(<[^>]+>|[^)\\n]+)\\s*\\)");
+        QSet<QString> paths;
+        int pos = 0;
+        while ((pos = link.indexIn(text, pos)) >= 0 && images.size() < 16) {
+            const QString path = inlineImagePath(link.cap(2), m_sessionCwd);
+            if (!path.isEmpty() && !paths.contains(path)) {
+                paths.insert(path);
+                QVariantMap image;
+                const QString anchor = m.value("uuid").toString().isEmpty() ? text : m.value("uuid").toString();
+                image["id"] = QLatin1String("linked-") + QString::fromLatin1(QCryptographicHash::hash(
+                    (m_currentSessionId + anchor + path).toUtf8(), QCryptographicHash::Sha1).toHex());
+                image["name"] = QFileInfo(path).fileName();
+                image["path"] = path;
+                image["legacy"] = true;
+                image["caption"] = link.cap(1);
+                images.append(image);
+            }
+            pos += link.matchedLength();
+        }
     }
-    // Process view: the daemon attaches each step to the message it FOLLOWED,
-    // so appending here keeps top-to-bottom the order it happened.
-    QVariantList steps = m.value("steps").toList();
-    if (!steps.isEmpty())
-        appendStepItems(out, steps);
+    QSet<QString> shown;
+    if (!blocks.isEmpty()) {
+        for (int b = 0; b < blocks.size(); ++b) {
+            const QVariantMap block = blocks.at(b).toMap();
+            bool replaced = false;
+            if (block.value("k").toString() == QLatin1String("img")) {
+                const QString path = inlineImagePath(block.value("url").toString(), m_sessionCwd);
+                for (int i = 0; i < images.size(); ++i) {
+                    const QVariantMap image = images.at(i).toMap();
+                    if (image.value("path").toString() == path) {
+                        if (!shown.contains(image.value("id").toString())) out.append(sessionImageItem(image));
+                        shown.insert(image.value("id").toString());
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+            if (!replaced) appendRenderedBlocks(out, QVariantList() << blocks.at(b), false);
+        }
+    } else if (!m.value("text").toString().isEmpty()) {
+        out.append(blockItem(role == "user" ? "user" : "p", m.value("text").toString(), QString(), false));
+    }
+    for (int i = 0; i < images.size(); ++i) {
+        const QVariantMap image = images.at(i).toMap();
+        if (!image.value("id").toString().isEmpty() && !shown.contains(image.value("id").toString()))
+            out.append(sessionImageItem(image));
+    }
+    const QVariantList steps = m.value("steps").toList();
+    if (!steps.isEmpty()) appendStepItems(out, steps);
 }
 
 // ---------------------------------------------------------------- API calls
@@ -2266,6 +2579,34 @@ void ApiClient::openUrl(const QString &url)
     request.setAction("bb.action.OPEN");
     request.setUri(QUrl(clean));
     manager.invoke(request);
+}
+
+QString ApiClient::featureUrl(const QString &page, const QString &base,
+                              const QString &token, const QString &session) const
+{
+    if (page != QLatin1String("coordinator") && page != QLatin1String("session-images"))
+        return QString();
+    QString root = base.isEmpty() ? m_baseUrl : base;
+    while (root.endsWith(QLatin1Char('/'))) root.chop(1);
+    const QString secret = base.isEmpty() ? m_token : token;
+    return root + QLatin1Char('/') + page + QLatin1String("#token=")
+            + QString::fromLatin1(QUrl::toPercentEncoding(secret))
+            + (session.isEmpty() ? QString() : QLatin1String("&session=")
+               + QString::fromLatin1(QUrl::toPercentEncoding(session)));
+}
+
+void ApiClient::saveSessionImage(const QString &source, const QString &name)
+{
+    const QString cache = QDir::homePath() + QLatin1String("/data/session-images/");
+    const QString realCache = QFileInfo(cache).canonicalFilePath();
+    if (realCache.isEmpty() || !QFileInfo(source).canonicalFilePath().startsWith(realCache + QLatin1Char('/')))
+        return;
+    const QString dir = QLatin1String("/accounts/1000/shared/downloads/AgentRemote");
+    QDir().mkpath(dir);
+    QString dest = dir + QLatin1Char('/') + QFileInfo(name).fileName();
+    if (QFile::exists(dest))
+        dest = dir + QLatin1Char('/') + QString::number(QDateTime::currentMSecsSinceEpoch()) + QLatin1Char('-') + QFileInfo(name).fileName();
+    setTranscriptStatus(QFile::copy(source, dest) ? tr("Image saved to Downloads/AgentRemote") : tr("Could not save image"));
 }
 
 QVariantMap ApiClient::parsePairingUri(const QString &text) const
@@ -2472,6 +2813,10 @@ bool ApiClient::profileEnabled(int profileIndex) const
 
 void ApiClient::setProfileEnabled(int index, bool on)
 {
+#if defined(VARIANT_WORKSHOP)
+    Q_UNUSED(index); Q_UNUSED(on);
+    return;
+#endif
     if (index < 0 || index >= m_profiles.size())
         return;
     QVariantMap p = m_profiles.at(index).toMap();
@@ -2618,8 +2963,9 @@ void ApiClient::setProjectFilter(const QString &projectId, const QString &name)
     refreshSessions();
 }
 
-void ApiClient::requestNewSession(const QString &cwd, const QString &projectName)
+void ApiClient::requestNewSession(const QString &cwd, const QString &projectName, const QString &kind)
 {
+    m_newSessionKind = kind == QLatin1String("coordinator") ? kind : QLatin1String("session");
     m_newSessionCwd = cwd;
     m_newSessionProjectName = projectName;
     m_newSessionRequestRev++;
@@ -2646,18 +2992,28 @@ void ApiClient::openTranscript(const QString &sessionId)
     }
 
     m_currentSessionId = sessionId;
+    m_sessionKind = QLatin1String("session");
+    m_coordinatorKey.clear();
+    m_coordinatorTasks.clear();
+    m_coordinatorTimer.stop();
+    m_coordinatorInFlight = false;
     // Model + cwd + provider from the list row we came from. cwd is where
     // "!cmd" shell escapes run on the daemon. Prefer preserving a provider
     // already set by openSessionRow (before switchProfile wiped the list).
     const QString keepProvider = m_sessionProvider;
     m_sessionModel.clear();
+    m_sessionModelPinned.clear();
     m_sessionCwd.clear();
     m_sessionProvider.clear();
     for (int i = 0; i < m_sessions.size(); ++i) {
         QVariantMap s = m_sessions.at(i).toMap();
         if (s.value("id").toString() == sessionId) {
+            m_sessionKind = s.value("kind", "session").toString();
+            m_coordinatorKey = s.value("coordinator_key").toString();
             m_sessionModel = s.value("model").toString();
+            m_sessionModelPinned = s.value("model_pinned").toString();
             m_sessionCwd = s.value("cwd").toString();
+            if(workshopApp() && s.value("command_status").toString()!="unresolved" && !s.value("active_job_id").toString().isEmpty())m_sessionJobs[sessionId]=s.value("active_job_id").toString();
             // The row's own provider, not the active profile's: the unified
             // list merges daemons, so the open session may belong to another
             // one — that is what made the banner read "Agent is ...".
@@ -2709,6 +3065,10 @@ void ApiClient::openTranscript(const QString &sessionId)
 
     recomputeLiveStatus();
     refreshTranscript();
+    if (m_sessionKind == QLatin1String("coordinator")) {
+        m_coordinatorTimer.start();
+        fetchCoordinatorTasks();
+    }
 }
 
 // Forget what the status stream said about the previous tracked job; until
@@ -2744,6 +3104,49 @@ void ApiClient::attachToJob(const QString &jobId, bool adopted)
     setJobTicker(workingLine());
     m_pollTimer.start();
     emit jobRunningChanged();
+}
+
+void ApiClient::appendCoordinatorAssignments(QVariantList &out)
+{
+    if (m_sessionKind != QLatin1String("coordinator") || m_coordinatorKey.isEmpty())
+        return;
+    for (int i = 0; i < m_coordinatorTasks.size(); ++i) {
+        const QVariantMap task = m_coordinatorTasks.at(i).toMap();
+        QVariantMap item = blockItem("assignment", task.value("result").toString(), QString(), false);
+        item["task"] = task;
+        out.append(item);
+    }
+}
+
+void ApiClient::refreshCoordinatorAssignmentRows()
+{
+    // Update individual transcript rows without clearing the reader's model.
+    for (int i = m_messages.size() - 1; i >= 0; --i) {
+        if (m_messages.at(i).toMap().value("kind").toString() == QLatin1String("assignment")) {
+            m_messages.removeAt(i);
+            publishStepEdit(QLatin1String("remove"), i, QVariantMap());
+        }
+    }
+    QVariantList rows;
+    appendCoordinatorAssignments(rows);
+    for (int i = 0; i < rows.size(); ++i) {
+        const int index = m_messages.size();
+        m_messages.append(rows.at(i));
+        publishStepEdit(QLatin1String("insert"), index, rows.at(i).toMap());
+    }
+}
+
+void ApiClient::pollCoordinatorTasks() { fetchCoordinatorTasks(); }
+
+void ApiClient::fetchCoordinatorTasks()
+{
+    if (m_sessionKind != QLatin1String("coordinator") || m_coordinatorKey.isEmpty() || m_coordinatorInFlight)
+        return;
+    m_coordinatorInFlight = true;
+    QNetworkReply *reply = get(QLatin1String("/api/coordinator?coordinator=")
+                              + QString::fromLatin1(QUrl::toPercentEncoding(m_coordinatorKey)), QLatin1String("coordinatortasks"));
+    reply->setProperty("sid", m_currentSessionId);
+    reply->setProperty("coordinatorKey", m_coordinatorKey);
 }
 
 void ApiClient::refreshTranscript()
@@ -2873,11 +3276,12 @@ void ApiClient::sendPrompt(const QString &prompt)
     QString p = prompt.trimmed();
     if (p.isEmpty())
         return;
+    if(workshopApp() && promptSubmitting()){setTranscriptStatus(tr("Waiting for request acknowledgement. Your draft is kept."));return;}
 
     // Shell escape: "!command" runs on the daemon in the open session's
     // project folder, then feeds the output into the conversation so the
     // AI can see it (with a silent directive - no reply expected).
-    if (p.startsWith(QLatin1Char('!'))) {
+    if (!workshopApp() && p.startsWith(QLatin1Char('!'))) {
         QString cmd = p.mid(1).trimmed();
         if (!cmd.isEmpty() && !m_currentSessionId.isEmpty()) {
             m_messages.append(blockItem("gap", QString(), QString(), true));
@@ -2907,7 +3311,7 @@ void ApiClient::sendPrompt(const QString &prompt)
     // /rewind is served by the daemon itself, so it works headless too), so
     // anything not on the OPEN session's list is refused here rather than
     // wasting a turn on a command the harness would not understand.
-    if (p.startsWith(QLatin1Char('/'))) {
+    if (!workshopApp() && p.startsWith(QLatin1Char('/'))) {
         QString cmd = p.section(QRegExp("\\s"), 0, 0);
         const QStringList allowed = sessionSlashCommands();
         if (QRegExp("/[A-Za-z][A-Za-z0-9_-]*").exactMatch(cmd)
@@ -2933,7 +3337,7 @@ void ApiClient::sendPrompt(const QString &prompt)
         // the message is typed straight into its input and runs there when
         // the current turn ends (the job stays on watch, so the reply still
         // streams here). Everything else queues on the daemon.
-        if (interactiveMode()) {
+        if (interactiveMode() && !workshopApp()) {
             m_messages.append(blockItem("gap", QString(), QString(), true));
             appendLiveItem(userLiveItem(p));
             if (!m_jobId.isEmpty()) {
@@ -2986,7 +3390,9 @@ void ApiClient::postPrompt(const QString &prompt)
     QVariantMap body;
     body["prompt"] = prompt;
     body["permission_mode"] = wireExecMode(m_permissionMode);
-    body["model"] = overrideFor(m_modelOverride, sessionCapSetModel(),
+    // This session's own model: the pin, else what it last ran on. The
+    // daemon prefers its pin over anything sent here, so the two agree.
+    body["model"] = overrideFor(sessionModelEffective(), sessionCapSetModel(),
                                 sessionModels());
     body["effort"] = overrideFor(m_effortOverride, sessionCapSetEffort(),
                                  sessionEfforts());
@@ -3012,6 +3418,7 @@ void ApiClient::postQueuePrompt(const QString &jobId, const QString &prompt)
 {
     QVariantMap body;
     body["prompt"] = prompt;
+    if(workshopApp())body["model"]=overrideFor(m_modelOverride,sessionCapSetModel(),sessionModels());
     QNetworkReply *reply =
             post(QString("/api/jobs/%1/queue").arg(jobId), body, "queue");
     reply->setProperty("prompt", prompt);
@@ -3059,6 +3466,7 @@ void ApiClient::removeQueuedEcho(const QString &prompt)
 
 QString ApiClient::dropQueueNote(int droppedQueued)
 {
+    if(workshopApp() && droppedQueued==0)return m_queued.isEmpty()?QString():tr(" - %1 queued request(s) remain saved.").arg(m_queued.size()); // Never claim retained intents were dropped.
     QStringList &pending = m_pendingQueue[m_currentSessionId];
     int n = droppedQueued + pending.size() + m_queued.size();
     if (!pending.isEmpty() || !m_queued.isEmpty()) {
@@ -3072,7 +3480,7 @@ QString ApiClient::dropQueueNote(int droppedQueued)
 }
 
 void ApiClient::startNewSession(const QString &cwd, const QString &prompt,
-                                const QString &provider)
+                                const QString &provider, const QString &kind)
 {
     // m_awaitingJob only guards the double-tap window while the previous
     // POST is in flight; a *running* job is no obstacle - the daemon runs
@@ -3085,9 +3493,17 @@ void ApiClient::startNewSession(const QString &cwd, const QString &prompt,
     const bool needsCwd = harness.isEmpty()
             ? m_capRequiresCwd
             : harnessRequiresCwd(harness);
-    if (cwd.isEmpty() && needsCwd)
+    if (cwd.isEmpty() && needsCwd && kind != QLatin1String("coordinator"))
         return;
+    if (kind == QLatin1String("coordinator") && !capCoordinatorSessions()) {
+        setTranscriptStatus(tr("Update the daemon to 2.30.0 to create coordinator sessions"));
+        return;
+    }
     detachJob();
+    m_sessionKind = kind == QLatin1String("coordinator") ? kind : QLatin1String("session");
+    m_coordinatorKey.clear();
+    m_coordinatorTasks.clear();
+    m_coordinatorTimer.stop();
     m_currentSessionId = QString();
     m_sessionCwd = cwd;
     if (!harness.isEmpty()) {
@@ -3103,6 +3519,7 @@ void ApiClient::startNewSession(const QString &cwd, const QString &prompt,
     m_awaitingJob = true;
     emit jobRunningChanged();
     QVariantMap body;
+    body["kind"] = m_sessionKind;
     body["cwd"] = cwd;
     body["prompt"] = prompt;
     body["permission_mode"] = wireExecMode(m_permissionMode);
@@ -3423,6 +3840,15 @@ void ApiClient::postNextUploadChunk()
     QNetworkRequest request = makeRequest(path);
     request.setHeader(QNetworkRequest::ContentTypeHeader,
                       "application/octet-stream");
+    if (m_activeProfile >= 0 && m_activeProfile < m_profiles.size()
+            && m_profiles.at(m_activeProfile).toMap().value("caps").toMap()
+                .value("attachment_compression").toBool() && slice.size() >= 8192) {
+        const QByteArray compressed = qCompress(slice, 3).mid(4);
+        if (compressed.size() < slice.size() * 0.9) {
+            slice = compressed;
+            request.setRawHeader("Content-Encoding", "deflate");
+        }
+    }
     QNetworkReply *reply = m_nam.post(request, slice);
     reply->setProperty("kind", QString("attach_chunk"));
     reply->setProperty("localName", m_uploadName);
@@ -3437,6 +3863,10 @@ void ApiClient::postNextUploadChunk()
 
 void ApiClient::uploadAttachment(const QString &fileUrl)
 {
+#if defined(VARIANT_WORKSHOP)
+    m_workshop->uploadAttachment(fileUrl);
+    return;
+#endif
     QString localPath = fileUrl;
     if (localPath.startsWith(QLatin1String("file://")))
         localPath = QUrl(fileUrl).toLocalFile();
@@ -4620,11 +5050,14 @@ void ApiClient::handleJobPoll(int httpStatus, const QVariant &data, bool parseOk
         }
     }
 
+    QVariantMap recovered=snap.value("draft").toMap();
+    if(!recovered.isEmpty()){recovered["job_id"]=snap.value("job_id",m_jobId);rememberRecoveredDraft(recovered);}
     QString status = snap["status"].toString().trimmed();
     // Status stream blip (reconnect / daemon restart): job left the active
     // list but is still running — keep polling, do not end as failure.
-    if (status == QLatin1String("starting")
+    if ((workshopApp() && (status == QLatin1String("queued") || status == QLatin1String("restoring"))) || status == QLatin1String("starting")
             || status == QLatin1String("running")) {
+        if(workshopApp() && status!="running")setJobTicker(status=="queued"?tr("Your request is queued…"):status=="restoring"?tr("Restoring your project…"):tr("Starting server…"));
         // Process view: tool_use/tool_result live in the journal, not this
         // event stream — pull the tail (throttled) so they appear while the
         // turn runs instead of all at once at the end.
@@ -4636,7 +5069,8 @@ void ApiClient::handleJobPoll(int httpStatus, const QVariant &data, bool parseOk
     // starts the next queued one and points at it. Follow the chain
     // instead of tearing the job UI down.
     QString nextJobId = snap["next_job_id"].toString();
-    if (status == "done" && !nextJobId.isEmpty()) {
+    if ((status == "done" || (workshopApp() && (status == "stopped" || status == "error"))) && !nextJobId.isEmpty()) {
+        if (workshopApp() && status != "done") appendLiveItem(blockItem("meta", status=="stopped"?tr("Previous request stopped. Continuing the next queued request."):tr("Previous request failed. Continuing the next queued request."),QString(),true));
         if (!forkId.isEmpty() && forkId != m_currentSessionId) {
             m_currentSessionId = forkId;
             emit currentSessionChanged();
@@ -4658,6 +5092,34 @@ void ApiClient::handleJobPoll(int httpStatus, const QVariant &data, bool parseOk
         handleJobEnd(status, snap["new_session_id"].toString(),
                      snap["error"].toString(),
                      snap["dropped_queued"].toInt());
+}
+
+static QString recoveryKey(const QString &base,const QString &session) {
+    return "workshop/recovery/" + QString::fromLatin1(QCryptographicHash::hash((base+"\n"+session).toUtf8(),QCryptographicHash::Sha1).toHex());
+}
+QVariantMap ApiClient::recoveredDraft() const {
+    QSettings settings(BRAND_SETTINGS_ORG,BRAND_SETTINGS_APP);
+    QVariantMap draft=settings.value(recoveryKey(m_baseUrl,m_currentSessionId)).toMap();
+    if(settings.value("workshop/recovery-dismissed/"+draft.value("job_id").toString()).toBool())return QVariantMap();
+    return draft;
+}
+QString ApiClient::recoverableDraft() const { return recoveredDraft().value("prompt").toString(); }
+QString ApiClient::recoverableModel() const { return recoveredDraft().value("model").toString(); }
+bool ApiClient::recoveryCreatesSession() const { return recoveredDraft().value("new_session").toBool(); }
+void ApiClient::rememberRecoveredDraft(const QVariantMap &draft) {
+#if defined(VARIANT_WORKSHOP)
+    if(draft.value("prompt").toString().isEmpty() || draft.value("job_id").toString().isEmpty())return;
+    QSettings settings(BRAND_SETTINGS_ORG,BRAND_SETTINGS_APP);
+    settings.setValue(recoveryKey(m_baseUrl,m_currentSessionId),draft);settings.sync();emit recoveryChanged();
+#else
+    Q_UNUSED(draft);
+#endif
+}
+void ApiClient::dismissRecoveredDraft(const QString &session) {
+    QSettings settings(BRAND_SETTINGS_ORG,BRAND_SETTINGS_APP);
+    const QVariantMap draft=settings.value(recoveryKey(m_baseUrl,session)).toMap();
+    if(!draft.value("job_id").toString().isEmpty())settings.setValue("workshop/recovery-dismissed/"+draft.value("job_id").toString(),true);
+    settings.remove(recoveryKey(m_baseUrl,session));settings.sync();emit recoveryChanged();
 }
 
 void ApiClient::handleJobEnd(const QString &status, const QString &newSessionId,
@@ -4713,8 +5175,12 @@ void ApiClient::handleJobEnd(const QString &status, const QString &newSessionId,
     // like a failed turn after a clean finish.
     if (status == QLatin1String("error")) {
         m_chime->play(Chime::CueError);
+#if defined(VARIANT_WORKSHOP)
+        QString base = tr("The request could not finish. Please try again.");
+#else
         QString base = error.isEmpty() ? tr("Job failed")
                                        : (tr("Job failed: ") + error);
+#endif
         m_jobEndStatus = base + dropQueueNote(droppedQueued);
         setTranscriptStatus(m_jobEndStatus);
         refreshTranscript();
@@ -4741,8 +5207,8 @@ void ApiClient::handleJobEnd(const QString &status, const QString &newSessionId,
 
 void ApiClient::onFinished(QNetworkReply *reply)
 {
-    reply->deleteLater();
     const QString kind = reply->property("kind").toString();
+    reply->deleteLater();
     // Inbox downloads stream into a file from their own slots; reading the
     // body here would steal its tail.
     if (kind == QLatin1String("drop_dl"))
@@ -4753,10 +5219,87 @@ void ApiClient::onFinished(QNetworkReply *reply)
     const QString networkError =
             reply->error() != QNetworkReply::NoError ? reply->errorString() : QString();
 
+    if (kind == QLatin1String("sessionimage")) {
+        const QString key = reply->property("imageKey").toString();
+        m_imageRequests.remove(key);
+        QString path;
+        if (networkError.isEmpty() && httpStatus == 200 && body.size() <= 10 * 1024 * 1024) {
+            QBuffer buffer;
+            buffer.setData(body);
+            buffer.open(QIODevice::ReadOnly);
+            QImageReader reader(&buffer);
+            const QSize size = reader.size();
+            if (size.isValid() && qint64(size.width()) * size.height() <= 32000000) {
+                QSize scaled = size;
+                scaled.scale(1600, 1600, Qt::KeepAspectRatio);
+                reader.setScaledSize(scaled);
+                const QImage image = reader.read();
+                if (!image.isNull()) {
+                    path = reply->property("imagePreview").toString();
+                    if (!image.save(path, "PNG")) path.clear();
+                    QFile original(reply->property("imageOriginal").toString());
+                    if (original.open(QIODevice::WriteOnly)) original.write(body);
+                }
+            }
+        }
+        if (path.isEmpty()) m_imageFailures.insert(key, tr("Image unavailable. Tap to retry."));
+        if (reply->property("sid").toString() == m_currentSessionId) {
+            for (int i = 0; i < m_messages.size(); ++i) {
+                QVariantMap item = m_messages.at(i).toMap();
+                if (item.value("kind").toString() == QLatin1String("sessionimage")
+                        && item.value("imageId").toString() == reply->property("imageId").toString()) {
+                    item["imgPath"] = path.isEmpty() ? QString() : QUrl::fromLocalFile(path).toString();
+                    item["imageError"] = m_imageFailures.value(key);
+                    if (!path.isEmpty()) {
+                        const QSize size = QImageReader(path).size();
+                        item["imageWidth"] = size.width();
+                        item["imageHeight"] = size.height();
+                    }
+                    m_messages.replace(i, item);
+                    publishStepEdit(QLatin1String("replace"), i, item);
+                }
+            }
+        }
+        return;
+    }
+
     bool parseOk = false;
     QVariant data = parseBody(body, &parseOk);
     const bool ok = networkError.isEmpty()
             && httpStatus >= 200 && httpStatus < 300 && parseOk;
+
+    if (kind == QLatin1String("coordinatortasks")) {
+        m_coordinatorInFlight = false;
+        if (m_sessionKind != QLatin1String("coordinator")
+                || reply->property("sid").toString() != m_currentSessionId
+                || reply->property("coordinatorKey").toString() != m_coordinatorKey)
+            return;
+        QVariantList tasks;
+        QString status;
+        if (!ok) status = httpErrorText(httpStatus, data, parseOk, networkError);
+        else {
+            const QVariantList runs = data.toMap().value("runs").toList();
+            for (int r = 0; r < runs.size(); ++r) {
+                const QVariantMap run = runs.at(r).toMap();
+                const QVariantList rows = run.value("tasks").toList();
+                for (int t = 0; t < rows.size(); ++t) {
+                    QVariantMap task = rows.at(t).toMap();
+                    task["instruction"] = run.value("prompt");
+                    task["runId"] = run.value("id");
+                    tasks.append(task);
+                }
+            }
+            if (tasks.isEmpty()) status = tr("No assignments yet. Ask this coordinator to work with your other sessions.");
+        }
+        if (tasks != m_coordinatorTasks || status != m_coordinatorStatus) {
+            m_coordinatorTasks = tasks;
+            m_coordinatorStatus = status;
+            ++m_coordinatorRev;
+            emit coordinatorTasksChanged();
+            refreshCoordinatorAssignmentRows();
+        }
+        return;
+    }
 
     if (kind == "job") {
         if (reply->property("jobId").toString() == m_jobId)
@@ -4791,6 +5334,12 @@ void ApiClient::onFinished(QNetworkReply *reply)
             const bool share = map.value("share", QVariant(false)).toBool();
             if (share != m_capShare) {
                 m_capShare = share;
+                emit capsChanged();
+            }
+            const bool sessOpts =
+                map.value("session_options", QVariant(false)).toBool();
+            if (sessOpts != m_capSessionOptions) {
+                m_capSessionOptions = sessOpts;
                 emit capsChanged();
             }
             QStringList commands;
@@ -4885,9 +5434,13 @@ void ApiClient::onFinished(QNetworkReply *reply)
 #endif
         } else {
             m_pingState = 3;
+#if defined(VARIANT_WORKSHOP)
+            m_pingInfo = tr("Could not reach Workshop. Please try again.");
+#else
             m_pingInfo = networkError.isEmpty()
                     ? tr("Unexpected response (HTTP %1)").arg(httpStatus)
                     : networkError;
+#endif
         }
         emit pingChanged();
         return;
@@ -5227,6 +5780,21 @@ void ApiClient::onFinished(QNetworkReply *reply)
         applyGoalRow(data.toMap().value("goal").toMap());
         return;
     }
+    if (kind == "sessionoptions") {
+        // The pin was applied optimistically; this is the daemon saying what
+        // it actually stored ("default" is not a pin, so it comes back "").
+        // A failure puts the picker back on the truth rather than a wish.
+        const QString pinned = ok ? data.toMap().value("model").toString()
+                                  : QString();
+        if (pinned != m_sessionModelPinned) {
+            m_sessionModelPinned = pinned;
+            emit currentSessionChanged();
+        }
+        if (!ok)
+            setTranscriptStatus(httpErrorText(httpStatus, data, parseOk,
+                                              networkError));
+        return;
+    }
     if (kind == "share") {
         if (!ok) {
             m_shareUrl.clear();
@@ -5330,7 +5898,23 @@ void ApiClient::onFinished(QNetworkReply *reply)
             emit jobRunningChanged();
         }
         if (ok) {
-            const QString jobId = data.toMap()["job_id"].toString();
+            const QString acceptedJobId = data.toMap()["job_id"].toString();
+            QString jobId = acceptedJobId;
+#if defined(VARIANT_WORKSHOP)
+            const QString activeJob=data.toMap().value("active_job_id").toString();if(!activeJob.isEmpty())jobId=activeJob;
+#endif
+#if defined(VARIANT_WORKSHOP)
+            const QString pendingFingerprint = reply->property("pendingFingerprint").toString();
+            if (!acceptedJobId.isEmpty() && !pendingFingerprint.isEmpty()) {
+                QSettings settings(BRAND_SETTINGS_ORG, BRAND_SETTINGS_APP);
+                const QString storage = "workshop/pending/" + pendingFingerprint;
+                if (settings.value(storage).toString() == reply->property("pendingKey").toString())
+                    settings.remove(storage);
+            }
+#endif
+#if defined(VARIANT_WORKSHOP)
+            if (!acceptedJobId.isEmpty()) { m_promptAckText=reply->property("submittedPrompt").toString(); ++m_promptAckRev; emit jobRunningChanged(); }
+#endif
             m_sessionJobs[sid] = jobId;
             // Prompts typed before the job id arrived now go to the
             // daemon's queue - regardless of which page is open now.
@@ -5390,9 +5974,19 @@ void ApiClient::onFinished(QNetworkReply *reply)
         QString prompt = reply->property("prompt").toString();
         QString jobId = reply->property("jobId").toString();
         if (ok) {
+#if defined(VARIANT_WORKSHOP)
+            const QString fingerprint = reply->property("pendingFingerprint").toString();
+            if (!data.toMap()["job_id"].toString().isEmpty() && !fingerprint.isEmpty()) {
+                QSettings settings(BRAND_SETTINGS_ORG, BRAND_SETTINGS_APP);
+                const QString storage = "workshop/pending/" + fingerprint;
+                if (settings.value(storage).toString() == reply->property("pendingKey").toString()) settings.remove(storage);
+                m_promptAckText=prompt; ++m_promptAckRev; emit jobRunningChanged();
+                setTranscriptStatus(tr("Queued for this session"));
+            }
+#endif
             if (jobId == m_jobId)
                 updateQueueFromServer(data.toMap()["queued"].toList());
-        } else if (jobId == m_jobId && !jobRunning() && !m_currentSessionId.isEmpty()) {
+        } else if (!workshopApp() && jobId == m_jobId && !jobRunning() && !m_currentSessionId.isEmpty()) {
             // The job finished before the queue request landed - send the
             // prompt directly instead of losing it.
             postPrompt(prompt);
@@ -5721,6 +6315,26 @@ void ApiClient::handleMessages(QNetworkReply *reply, const QVariant &data)
     const bool older = reply->property("older").toBool();
 
     QVariantMap payload = data.toMap();
+    m_sessionKind = payload.value("kind", "session").toString();
+    if (m_sessionKind == QLatin1String("coordinator")) {
+        m_coordinatorKey = payload.value("coordinator_key").toString();
+        m_coordinatorTimer.start();
+        fetchCoordinatorTasks();
+        emit currentSessionChanged();
+    } else {
+        m_coordinatorKey.clear();
+        m_coordinatorTasks.clear();
+        m_coordinatorTimer.stop();
+    }
+    if(workshopApp() && !older) {
+        const QString active=payload.value("session").toMap().value("active_job_id").toString();
+        if(!active.isEmpty() && payload.value("session").toMap().value("command_status").toString()!="unresolved" && m_jobId.isEmpty()){m_sessionJobs[m_currentSessionId]=active;attachToJob(active,true);}
+        QVariantList commands=payload.value("pending_commands").toList();
+        for(int i=0;i<commands.size();++i){QVariantMap command=commands.at(i).toMap();command["id"]=command.value("job_id");commands[i]=command;}
+        if(payload.contains("pending_commands"))updateQueueFromServer(commands);
+    }
+    const QVariantList recovered=payload.value("recoverable_drafts").toList();
+    if(!recovered.isEmpty())rememberRecoveredDraft(recovered.first().toMap());
     QVariantList raw = payload["messages"].toList();
 
     // Local build: block -> display item, including RichPaint rasterizing
@@ -5743,6 +6357,7 @@ void ApiClient::handleMessages(QNetworkReply *reply, const QVariant &data)
         m_prependRev++;
         emit prependChanged();
     } else {
+        appendCoordinatorAssignments(items);
         m_messages = items;
         m_earliestOffset = payload["offset"].toInt();
         bumpMessages(true);
@@ -5946,8 +6561,8 @@ void ApiClient::annotateWorkingSessions(bool bumpRev)
 
 void ApiClient::decorateSessionRow(QVariantMap &s) const
 {
-    // "main · 2h ago" for the list row's status column. Unified rows carry
-    // their daemon identity too: "Mac Claude · main · 2h ago" - in a merged
+    // "Claude · main · 2h ago" for the list row's status column. Unified rows carry
+    // their daemon identity too: "Mac · Claude · main · 2h ago" - in a merged
     // list, WHICH machine answers is the fact the row must not hide.
     QString branch = s.value("git_branch").toString();
     QString when = timeAgo(s.value("last_active").toString());
@@ -5955,6 +6570,26 @@ void ApiClient::decorateSessionRow(QVariantMap &s) const
     if (!branch.isEmpty() && !when.isEmpty())
         line += QString::fromUtf8(" \xC2\xB7 ");
     line += when;
+    // Keep the harness visible even when two rows share a host and accent
+    // (for example Claude and a GLM wrapper). Use this row's profile metadata.
+    QString provider = s.value("provider").toString();
+    if (provider.isEmpty())
+        provider = m_provider;
+    QString harness = provider.isEmpty() ? QString() : providerLabel(provider);
+    const int rowProfile = s.contains("profileIndex")
+            ? s.value("profileIndex").toInt() : m_activeProfile;
+    if (rowProfile >= 0 && rowProfile < m_profiles.size()) {
+        const QVariantMap profile = m_profiles.at(rowProfile).toMap();
+        QString label = profile.value("palettes").toMap().value(provider).toMap()
+                .value("label").toString();
+        if (label.isEmpty())
+            label = profile.value("provider_details").toMap().value(provider).toMap()
+                    .value("label").toString();
+        if (!label.isEmpty())
+            harness = label;
+    }
+    if (!harness.isEmpty())
+        line = harness + (line.isEmpty() ? QString() : QString::fromUtf8(" · ") + line);
     const QString profileName = s.value("profileName").toString();
     if (!profileName.isEmpty()) {
         line = line.isEmpty()
@@ -5982,6 +6617,8 @@ void ApiClient::decorateSessionRow(QVariantMap &s) const
                     : line + QString::fromUtf8(" \xC2\xB7 ") + label;
         }
     }
+    if (s.value("kind").toString() == QLatin1String("coordinator"))
+        line = tr("Coordinator") + (line.isEmpty() ? QString() : QString::fromUtf8(" · ") + line);
     s["status_line"] = line;
     s["working"] = false;
     // Bake the client into the row: a contextActions ActionItem can only
@@ -6253,6 +6890,108 @@ void ApiClient::clearPendingQuestion()
     emit questionChanged();
 }
 
+void ApiClient::setLoggedIn(bool on)
+{
+    if (m_loggedIn == on)
+        return;
+    m_loggedIn = on;
+    emit loggedInChanged();
+    emit settingsChanged();
+}
+
+void ApiClient::restoreWorkshopSession()
+{
+#if defined(VARIANT_WORKSHOP)
+    QSettings settings(BRAND_SETTINGS_ORG, BRAND_SETTINGS_APP);
+    const QString raw = settings.value("session").toString();
+    if (raw.isEmpty() || QUrl(m_baseUrl).scheme() != QLatin1String("https"))
+        return;
+    QNetworkCookie cookie(QByteArray("bb10_session"), raw.toUtf8());
+    const QUrl url(m_baseUrl);
+    cookie.setDomain(url.host());
+    cookie.setPath("/");
+    QList<QNetworkCookie> cookies;
+    cookies.append(cookie);
+    m_nam.cookieJar()->setCookiesFromUrl(cookies, url);
+    m_loggedIn = true;
+#else
+    Q_UNUSED(this);
+#endif
+}
+
+void ApiClient::login(const QString &email, const QString &password)
+{
+#if !defined(VARIANT_WORKSHOP)
+    Q_UNUSED(email);
+    Q_UNUSED(password);
+    return;
+#else
+    if (m_loginReply)
+        return;
+    m_baseUrl = QLatin1String(BRAND_DEFAULT_URL);
+    if (QUrl(m_baseUrl).scheme() != QLatin1String("https")) {
+        m_loginMessage = tr("Workshop is unavailable. Please try again later.");
+        emit loggedInChanged();
+        return;
+    }
+    m_loginMessage = QString();
+    QNetworkRequest request(QUrl(m_baseUrl + "/login"));
+    request.setHeader(QNetworkRequest::ContentTypeHeader,
+                      QLatin1String("application/x-www-form-urlencoded"));
+    request.setRawHeader("X-BB10-Form", "1");
+    const QByteArray body = QByteArray("email=")
+            + QUrl::toPercentEncoding(email.trimmed())
+            + "&password=" + QUrl::toPercentEncoding(password);
+    m_loginReply = m_nam.post(request, body);
+    connect(m_loginReply, SIGNAL(finished()), this, SLOT(onLoginFinished()));
+#endif
+}
+
+void ApiClient::onLoginFinished()
+{
+    QNetworkReply *reply = m_loginReply;
+    m_loginReply = 0;
+    if (!reply)
+        return;
+    reply->deleteLater();
+#if defined(VARIANT_WORKSHOP)
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (status == 204) {
+        const QUrl url(m_baseUrl);
+        const QList<QNetworkCookie> cookies = m_nam.cookieJar()->cookiesForUrl(url);
+        QString raw;
+        for (int i = 0; i < cookies.size(); ++i) {
+            if (cookies.at(i).name() == "bb10_session")
+                raw = QString::fromUtf8(cookies.at(i).value());
+        }
+        QSettings settings(BRAND_SETTINGS_ORG, BRAND_SETTINGS_APP);
+        settings.setValue("session", raw);
+        m_loginMessage.clear();
+        setLoggedIn(true);
+        refreshSessions();
+        return;
+    }
+    m_loginMessage = (status == 401) ? tr("Email or password is wrong")
+                   : (status == 403) ? tr("Verify your email first. Open your Workshop website and use Resend verification link.")
+                                     : tr("Could not sign in");
+    emit loggedInChanged();
+#else
+    Q_UNUSED(reply);
+#endif
+}
+
+void ApiClient::logout()
+{
+#if defined(VARIANT_WORKSHOP)
+    if (!m_baseUrl.isEmpty())
+        m_nam.cookieJar()->setCookiesFromUrl(QList<QNetworkCookie>(), QUrl(m_baseUrl));
+    QSettings settings(BRAND_SETTINGS_ORG, BRAND_SETTINGS_APP);
+    settings.remove("session");
+    m_workshop->reset();
+    setLoggedIn(false);
+#endif
+}
+
 void ApiClient::bumpMessages(bool scrollToEnd, int anchorIndex)
 {
     m_scrollToEnd = scrollToEnd;
@@ -6262,3 +7001,5 @@ void ApiClient::bumpMessages(bool scrollToEnd, int anchorIndex)
     m_messageRev++;
     emit messagesChanged();
 }
+
+void ApiClient::onWorkshopSslErrors(QNetworkReply *reply,const QList<QSslError> &errors) { workshopCorrectIPMismatch(reply,errors,m_baseUrl); }

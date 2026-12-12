@@ -255,7 +255,13 @@ lv_obj_t *makeProviderBadge(lv_obj_t *parent, const String &p) {
     lv_obj_set_style_line_color(ln, ink, 0);
   };
 
-  if (p.startsWith("cl")) {
+  if (p != "claude" && agentapi::providerLabel(p) != p) {
+    lv_obj_t *label = lv_label_create(chip);
+    String shortName = agentapi::providerLabel(p).substring(0, 2);
+    lv_label_set_text(label, shortName.c_str());
+    lv_obj_set_style_text_color(label, ink, 0);
+    lv_obj_center(label);
+  } else if (p.startsWith("cl")) {
     // Starburst: four strokes through the centre.
     lv_point_precise_t *pts =
         (lv_point_precise_t *)lv_malloc(sizeof(lv_point_precise_t) * 8);
@@ -1328,7 +1334,7 @@ void fillUsage() {
     // "claude · you@x.com — weekly" when account is known; else title alone.
     String label = u.title;
     if (u.provider.length() || u.account.length()) {
-      String head = u.provider;
+      String head = agentapi::providerLabel(u.provider);
       if (u.account.length()) {
         if (head.length()) head += " · ";
         head += u.account;

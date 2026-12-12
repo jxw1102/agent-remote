@@ -10,6 +10,7 @@
 
 import { renderMarkdown, inlineInto, paintCode } from "./md.js";
 import { qrSvg } from "./qr.js";
+import { linkedSessionImages } from "./session-images.js";
 
 const PROVIDERS = {
   claude: { label: "Claude", accent: "#d97757", heading: "#e08a5c", inline: "#e0a183" },
@@ -1077,7 +1078,7 @@ function applyRemotePalettes(ping) {
   Object.entries(map).forEach(([name, p]) => {
     if (!p || !p.accent) return;
     const cur = PROVIDERS[name] || {};
-    if (cur.accent === p.accent && (!p.heading || cur.heading === p.heading)
+    if ((!p.label || cur.label === p.label) && cur.accent === p.accent && (!p.heading || cur.heading === p.heading)
         && (!p.inline || cur.inline === p.inline)) return;
     PROVIDERS[name] = {
       ...cur,
@@ -1154,6 +1155,9 @@ async function pingProfile(profile) {
     profile.share = !!ping.share;
     // Linked host files (agentremoted ≥ 2.20): /api/sessions/<id>/file.
     profile.linkedFiles = !!ping.linked_files;
+    profile.sessionImages = !!ping.session_images;
+    profile.coordinator = !!ping.coordinator;
+    profile.coordinatorSessions = !!ping.coordinator_sessions;
     // Changes view (agentremoted ≥ 2.24): /api/sessions/<id>/changes.
     profile.changes = !!ping.changes;
     // ?scope=turn (agentremoted ≥ 2.26): what this turn changed, measured
@@ -1166,6 +1170,7 @@ async function pingProfile(profile) {
     profile.sessionOptions = !!ping.session_options;
     // Live TUI frames pushed over SSE + ordered key batches (agentremoted ≥ 2.22).
     profile.tuiStream = !!ping.tui_stream;
+    profile.uploadCompression = !!(ping.caps && ping.caps.attachment_compression);
     profile.chunkedUpload = !!ping.chunked_upload
       || !!(ping.caps && ping.caps.chunked_upload);
     if (typeof ping.max_upload_mb === "number" && ping.max_upload_mb > 0) {
@@ -2241,6 +2246,7 @@ function renderSessions() {
     const pal = providerOf(row.provider);
     const btn = el("button", "row");
     btn.type = "button";
+    if (row.session.kind === "coordinator") btn.classList.add("coordinator-row");
     // Handlers read the row through the node: a row that is kept on screen
     // is handed the newer data (see reconcileList).
     btn._row = row;
@@ -3853,12 +3859,12 @@ function expandMessages(messages, offset) {
     if (m.role === "user" && text.startsWith("[shell] ! ") && text.includes("\n[output]\n")) {
       const command = text.split("\n[output]\n")[0].replace(/^\[shell\] /, "").trim();
       const body = text.split("\n[output]\n")[1].split("\n[silent]")[0].trim();
-      out.push({ id, role: "user", text: command, ts, steps: m.steps || null });
+      out.push({ id, role: "user", text: command, ts, steps: m.steps || null, images: m.images || (m.role === "assistant" ? linkedSessionImages(text, state.open?.session?.cwd || "") : []) });
       if (body) out.push({ id: id + ":out", role: "assistant", text: body, ts });
       return;
     }
     out.push({ id, role: m.role, text, metaKind: m.metaKind || "", ts,
-               steps: m.steps || null });
+               steps: m.steps || null, images: m.images || (m.role === "assistant" ? linkedSessionImages(text, state.open?.session?.cwd || "") : []) });
   });
   return out;
 }
@@ -4062,8 +4068,142 @@ function renderMessage(item) {
     return wrap;
   }
   wrap.appendChild(renderMarkdown(item.text));
+  if (item.images && item.images.length) wrap.appendChild(renderSessionImages(item.images));
   wrap.appendChild(messageToolsRow(item));
   return wrap;
+}
+
+// Retained raster attachments use authenticated fetches, never token URLs.
+function showSessionImage(image, blob) {
+  const url = URL.createObjectURL(blob);
+  const viewport = el("div", "image-viewport");
+  viewport.tabIndex = 0;
+  viewport.setAttribute("role", "dialog");
+  viewport.setAttribute("aria-label", image.caption || image.name);
+  const img = el("img", "session-image-full");
+  img.src = url;
+  img.alt = image.caption || image.name;
+  img.draggable = false;
+  viewport.appendChild(img);
+  document.body.appendChild(viewport);
+  const previousFocus = document.activeElement;
+  const close = () => {
+    viewport.remove(); URL.revokeObjectURL(url);
+    document.removeEventListener("keydown", keydown);
+    previousFocus?.focus();
+  };
+  const keydown = event => { if (event.key === "Escape") close(); };
+  document.addEventListener("keydown", keydown);
+  viewport.focus();
+  let zoom = 1, x = 0, y = 0, moved = false;
+  const pointers = new Map();
+  const apply = () => {
+    if (zoom === 1) x = y = 0;
+    img.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
+  };
+  const distance = () => {
+    const [a, b] = [...pointers.values()];
+    return b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
+  };
+  viewport.onpointerdown = event => {
+    if (!pointers.size) moved = false;
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    viewport.setPointerCapture(event.pointerId);
+  };
+  viewport.onpointermove = event => {
+    const old = pointers.get(event.pointerId);
+    if (!old) return;
+    const before = distance();
+    const dx = event.clientX - old.x, dy = event.clientY - old.y;
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.size > 1 && before > 0) {
+      zoom = Math.max(1, Math.min(8, zoom * distance() / before)); moved = true;
+    } else if (Math.abs(dx) + Math.abs(dy) > 2) {
+      x += dx; y += dy; moved = true;
+    }
+    apply();
+  };
+  viewport.onpointerup = event => {
+    pointers.delete(event.pointerId);
+    if (!moved && !pointers.size) close();
+  };
+  viewport.onpointercancel = event => { pointers.delete(event.pointerId); moved = true; };
+  viewport.onwheel = event => {
+    event.preventDefault();
+    zoom = Math.max(1, Math.min(8, zoom * Math.exp(-event.deltaY * 0.002)));
+    apply();
+  };
+
+}
+
+function renderSessionImages(images) {
+  const grid = el("div", "session-images");
+  const open = state.open;
+  const profile = open && profileById(open.profileId);
+  if (!profile) return grid;
+  for (const image of images) {
+    const card = el("button", "session-image-card");
+    card.type = "button";
+    const img = el("img");
+    img.alt = image.caption || image.name;
+    const label = el("span", null, image.caption || image.name);
+    const spinner = el("span", "spinner");
+    spinner.setAttribute("aria-label", "Loading image");
+    card.append(img, spinner, label);
+    grid.appendChild(card);
+    let blob, loading = false;
+    const load = async () => {
+      if (blob || loading) return;
+      loading = true;
+      spinner.hidden = false;
+      try {
+        const path = image.legacyPath
+          ? `/api/sessions/${encodeURIComponent(open.sessionId)}/file?path=${encodeURIComponent(image.legacyPath)}`
+          : `/api/sessions/${encodeURIComponent(open.sessionId)}/images/${image.id}`;
+        blob = await call(profile, path, { raw: true });
+        const url = URL.createObjectURL(blob);
+        img.onload = img.onerror = () => { URL.revokeObjectURL(url); spinner.hidden = true; };
+        img.src = url;
+        label.textContent = image.caption || image.name;
+      } catch (e) {
+        spinner.hidden = true;
+        label.textContent = `${image.name} · unavailable, tap to retry`;
+      } finally { loading = false; }
+    };
+    card.onclick = async () => {
+      if (!blob) await load();
+      if (blob) showSessionImage(image, blob);
+    };
+    if (typeof IntersectionObserver !== "undefined") {
+      const observer = new IntersectionObserver(entries => {
+        if (entries.some(e => e.isIntersecting)) { observer.disconnect(); load(); }
+      });
+      observer.observe(card);
+      // Disconnect observers for transcript rows replaced before entering view.
+      setTimeout(() => { if (!card.isConnected) observer.disconnect(); }, 60000);
+    } else { load(); }
+  }
+  return grid;
+}
+
+function featureUrl(profile, page, extra = {}) {
+  const url = new URL(profile.baseUrl.replace(/\/+$/, "") + "/" + page);
+  url.hash = new URLSearchParams({ token: profile.token, ...extra }).toString();
+  return url.href;
+}
+
+function openCoordinator() {
+  const profiles = state.profiles.filter(p => p.enabled !== false);
+  modal({ title: "Coordinate sessions", build(body) {
+    body.appendChild(el("p", "muted", "Choose a machine. Its coordinator can send an instruction to sessions across providers and collect their results."));
+    if (!profiles.length) body.appendChild(el("p", null, "Add a daemon first."));
+    for (const profile of profiles) {
+      const button = el("button", "coordinator-machine", profile.name || profile.baseUrl);
+      button.type = "button";
+      button.onclick = () => window.open(featureUrl(profile, "coordinator"), "_blank", "noopener,noreferrer");
+      body.appendChild(button);
+    }
+  }, actions: [{ label: "Close", primary: true }] });
 }
 
 // ------------------------------------------------------- linked host files
@@ -5886,6 +6026,7 @@ function normalizeProfile(p) {
     linkedFiles: !!p.linkedFiles,
     tuiStream: !!p.tuiStream,
     chunkedUpload: !!p.chunkedUpload,
+    uploadCompression: !!p.uploadCompression,
     ...(typeof p.maxUploadMb === "number" && p.maxUploadMb > 0
       ? { maxUploadMb: p.maxUploadMb } : {}),
     execMode: normalizeExecMode(p.execMode || ""),
@@ -5914,6 +6055,7 @@ function openNewSession() {
   // wiped whatever was typed while it loaded.
   let draftCwd = "";
   let draftPrompt = "";
+  let sessionKind = "session";
   let live = null;   // the inputs of the generation currently on screen
 
   /** Pull the on-screen values into the draft before the body is rebuilt. */
@@ -5935,6 +6077,17 @@ function openNewSession() {
       title: "New session",
       wide: true,
       build(body) {
+        if (picked.coordinatorSessions) {
+          const field = el("div", "field");
+          field.appendChild(el("label", null, "Session type"));
+          const select = el("select");
+          for (const [value, label] of [["session", "Normal session"], ["coordinator", "Coordinator"]]) {
+            const option = el("option", null, label); option.value = value; select.appendChild(option);
+          }
+          select.value = sessionKind;
+          select.onchange = () => { sessionKind = select.value; render(); };
+          field.appendChild(select); body.appendChild(field);
+        }
         // Multiple daemon hosts → pick host first. One multi-harness host →
         // only the harness picker (Claude / Grok / Codex).
         if (candidates.length > 1) {
@@ -6126,13 +6279,13 @@ function openNewSession() {
             const prompt = f.prompt.value.trim();
             const h = f.harness();
             const p = f.picked();
-            if (!prompt || (requiresCwd(p, h) && !cwd)) {
+            if (!prompt || (sessionKind !== "coordinator" && requiresCwd(p, h) && !cwd)) {
               toast("A prompt" + (requiresCwd(p, h) ? " and a project folder are" : " is") + " required");
               return;
             }
             try {
               const body = {
-                cwd, prompt,
+                cwd, prompt, kind: picked.coordinatorSessions ? sessionKind : "session",
                 permission_mode: wireExecMode(execModeOf(p, h)),
                 // Coerce to a model valid for this harness (not the last Claude pick).
                 model: modelOf(p, h),
@@ -6635,12 +6788,21 @@ async function prepareUploadBlob(file) {
 /**
  * POST with upload progress (fetch has no upload progress events).
  */
-function postAttachment(url, token, blob, onProgress, signal) {
+async function postAttachment(url, token, blob, onProgress, signal, compress = false) {
+  const originalSize = blob.size;
+  let encoded = false;
+  if (compress && blob.size >= 8192 && typeof CompressionStream !== "undefined") {
+    try {
+      const zipped = await new Response(blob.stream().pipeThrough(new CompressionStream("gzip"))).blob();
+      if (zipped.size < blob.size * 0.9) { blob = zipped; encoded = true; }
+    } catch { /* Older browsers send the original bytes. */ }
+  }
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", url);
     xhr.setRequestHeader("X-Auth-Token", token);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    if (encoded) xhr.setRequestHeader("Content-Encoding", "gzip");
     xhr.responseType = "text";
     xhr.timeout = 120000;
     if (signal) {
@@ -6652,7 +6814,7 @@ function postAttachment(url, token, blob, onProgress, signal) {
     }
     xhr.upload.onprogress = (ev) => {
       if (onProgress && ev.lengthComputable) {
-        onProgress(ev.loaded, ev.total);
+        onProgress(Math.min(originalSize, Math.round(ev.loaded / ev.total * originalSize)), originalSize);
       }
     };
     xhr.onload = () => {
@@ -6681,14 +6843,14 @@ function sleepMs(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function postAttachmentRetry(url, token, blob, onProgress, signal, tries = 4) {
+async function postAttachmentRetry(url, token, blob, onProgress, signal, tries = 4, compress = false) {
   let last = null;
   for (let attempt = 0; attempt < tries; attempt++) {
     if (signal && signal.aborted) {
       throw Object.assign(new Error("aborted"), { name: "AbortError" });
     }
     try {
-      const res = await postAttachment(url, token, blob, onProgress, signal);
+      const res = await postAttachment(url, token, blob, onProgress, signal, compress);
       if (res.status >= 200 && res.status < 300) return res;
       if (res.status >= 400 && res.status < 500 && res.status !== 408) {
         throw new DaemonError(res.status,
@@ -6720,7 +6882,7 @@ async function uploadBlobSingle(profile, name, blob, onProgress, signal) {
   const url = profile.baseUrl.replace(/\/+$/, "")
     + "/api/attachments?name=" + encodeURIComponent(name);
   const { status, data } = await postAttachmentRetry(
-    url, profile.token, blob, onProgress, signal);
+    url, profile.token, blob, onProgress, signal, 4, profile.uploadCompression);
   if (status < 200 || status >= 300) {
     throw new DaemonError(status,
       (data && data.error) || (status === 413
@@ -6756,7 +6918,7 @@ async function uploadBlobChunked(profile, name, blob, onProgress, signal) {
         const n = sent + loaded;
         if (onProgress) onProgress(n, totalBytes);
       },
-      signal,
+      signal, 4, profile.uploadCompression,
     );
     sent = end;
     if (onProgress) onProgress(sent, totalBytes);

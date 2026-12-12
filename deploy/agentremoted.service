@@ -15,6 +15,9 @@ Environment=HOME=/root
 ExecStart=/usr/bin/python3 -m agentremoted
 Restart=on-failure
 RestartSec=3
+# Answer requests ahead of whatever else loads the box. The daemon starts
+# its children (tmux, agent TUIs, git) back at nice 0 itself.
+Nice=-20
 # Signal ONLY the daemon on stop/restart. The default (control-group) kills
 # every process in the cgroup, which includes the tmux server the daemon
 # spawned — so every interactive TUI died on each restart/redeploy. The

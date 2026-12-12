@@ -112,6 +112,8 @@ object LenientBoolMapSerializer : KSerializer<Map<String, Boolean>> {
 
 @Serializable
 data class ProviderDetailDto(
+    val harness: String = "",
+    val label: String = "",
     @Serializable(with = LenientBoolMapSerializer::class)
     val caps: Map<String, Boolean> = emptyMap(),
     @SerialName("slash_commands") val slashCommands: List<String> = emptyList(),
@@ -171,6 +173,9 @@ data class PingDto(
     val share: Boolean = false,
     /** GET /api/sessions/<id>/file — host files the agent linked (≥ 2.20). */
     @SerialName("linked_files") val linkedFiles: Boolean = false,
+    @SerialName("session_images") val sessionImages: Boolean = false,
+    val coordinator: Boolean = false,
+    @SerialName("coordinator_sessions") val coordinatorSessions: Boolean = false,
     /** GET /api/sessions/<id>/changes — working-tree changes (≥ 2.24). */
     val changes: Boolean = false,
     /** …and `?scope=turn`, what the last turn changed (≥ 2.26). */
@@ -213,6 +218,7 @@ data class ProjectsDto(val projects: List<ProjectDto> = emptyList())
 
 @Serializable
 data class SessionDto(
+    val kind: String = "session",
     val id: String = "",
     @SerialName("project_id") val projectId: String = "",
     val cwd: String = "",
@@ -313,6 +319,7 @@ data class SearchDto(
 
 @Serializable
 data class MessageDto(
+    val images: List<SessionImageDto> = emptyList(),
     val uuid: String = "",
     /** "user" | "assistant" | "status" (grok thought/worked lines). */
     val role: String = "",
@@ -685,6 +692,9 @@ data class Caps(
     val share: Boolean = false,
     /** Host files the agent linked (agentremoted >= 2.20). */
     val linkedFiles: Boolean = false,
+    val sessionImages: Boolean = false,
+    val coordinator: Boolean = false,
+    val coordinatorSessions: Boolean = false,
     /** The Changes view (agentremoted >= 2.24). */
     val changes: Boolean = false,
     /** …with a "This turn" scope as well (agentremoted >= 2.26). */
@@ -836,6 +846,9 @@ data class Caps(
             focus = ping.focus,
             share = ping.share,
             linkedFiles = ping.linkedFiles,
+            sessionImages = ping.sessionImages,
+            coordinator = ping.coordinator,
+            coordinatorSessions = ping.coordinatorSessions,
             changes = ping.changes,
             changesTurn = ping.changesTurn,
             sessionOptions = ping.sessionOptions,
@@ -885,3 +898,18 @@ object ExecMode {
 
     fun short(mode: String): String = label(mode)
 }
+
+@Serializable
+data class SessionImageDto(
+    val legacyPath: String = "",
+    val id: String = "",
+    val name: String = "",
+    val caption: String = "",
+    val mime: String = "image/png",
+    val width: Int = 0,
+    val height: Int = 0,
+    val bytes: Long = 0,
+)
+
+@Serializable
+data class SessionImagesDto(val images: List<SessionImageDto> = emptyList())

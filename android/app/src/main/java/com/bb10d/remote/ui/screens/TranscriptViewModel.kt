@@ -44,6 +44,7 @@ data class TranscriptItem(
     val severity: String = "info",
     /** Process view: the working steps that followed this message. */
     val steps: List<StepDto> = emptyList(),
+    val images: List<com.bb10d.remote.data.SessionImageDto> = emptyList(),
 )
 
 /** A host file the agent linked, opened through the daemon. */
@@ -586,6 +587,9 @@ class TranscriptViewModel(
                     text = msg.text,
                     ts = msg.ts,
                     metaKind = msg.metaKind,
+                    images = msg.images.ifEmpty {
+                        if (msg.role == "assistant") com.bb10d.remote.data.linkedSessionImages(msg.text, _session.value?.cwd.orEmpty()) else emptyList()
+                    },
                 ),
             )
             // Steps hang under the message they FOLLOWED — on a split shell
@@ -1113,6 +1117,13 @@ class TranscriptViewModel(
      * so the bytes come from the daemon, which only serves files the
      * session itself linked inside its working folder.
      */
+    suspend fun listImages(): List<com.bb10d.remote.data.SessionImageDto> =
+        (client ?: error("No daemon configured")).sessionImages(_ref.value.sessionId).images
+
+    suspend fun loadImage(image: com.bb10d.remote.data.SessionImageDto): ByteArray =
+        if (image.legacyPath.isNotEmpty()) (client ?: error("No daemon configured")).linkedFile(_ref.value.sessionId, image.legacyPath).bytes
+        else (client ?: error("No daemon configured")).sessionImage(_ref.value.sessionId, image.id)
+
     fun openHostFile(href: String) {
         val decoded = runCatching { java.net.URLDecoder.decode(href.replace("+", "%2B"), "UTF-8") }
             .getOrDefault(href)
@@ -1197,6 +1208,7 @@ class TranscriptViewModel(
         val name: String,
         val path: String = "",  // host path once uploaded
         val uploading: Boolean = true,
+        val progress: Int = 0,
     )
 
     private val _attachments = MutableStateFlow<List<ComposerAttachment>>(emptyList())
@@ -1224,7 +1236,13 @@ class TranscriptViewModel(
         viewModelScope.launch {
             try {
                 val chunked = profile.value?.caps?.chunkedUpload == true
-                val dto = c.uploadAttachment(safeName, bytes, chunked = chunked)
+                val dto = c.uploadAttachment(safeName, bytes, chunked = chunked,
+                    compress = profile.value?.caps?.get("attachment_compression") == true) { sent, total ->
+                    _attachments.value = _attachments.value.map {
+                        if (it.id == chip.id) it.copy(progress = maxOf(it.progress,
+                            (sent.toLong() * 100 / total).toInt())) else it
+                    }
+                }
                 val path = dto.path.trim()
                 if (path.isEmpty()) throw DaemonException(0, "daemon returned no path")
                 _attachments.value = _attachments.value.map {

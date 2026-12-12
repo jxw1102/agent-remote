@@ -1051,6 +1051,8 @@ def _as_float(v) -> float:
 class CodexStore:
     """Read Codex threads from the on-disk SQLite index + rollout JSONL."""
 
+    supports_image_sources = True
+
     def __init__(self, home: Path, config=None):
         self.home = Path(home).expanduser()
         self.config = config
@@ -1074,30 +1076,41 @@ class CodexStore:
         legacy = self.home / "state.sqlite"
         return legacy if legacy.is_file() else None
 
-    def goals(self) -> dict:
+    def goals(self, strict: bool = False) -> dict | None:
         """thread id -> its goal, straight out of Codex's goals database.
 
         A goal is what makes a thread restart itself after each turn, so it
         is also the only honest answer to "is this thread supposed to still
         be working". Missing database, older CLI, no goals: {}.
+
+        A database that is there but cannot be read right now (codex holds
+        a write lock, the disk is slow) is {} too, unless `strict`: then it
+        is None, so a caller that acts on a missing goal can tell "no goal"
+        from "could not look".
         """
+        failed = None if strict else {}
         candidates = sorted(self.home.glob(_GOALS_GLOB), reverse=True)
         db = next((p for p in candidates if p.is_file()), None)
         if db is None:
             return {}
         out = {}
         try:
-            con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+            con = sqlite3.connect("file:%s?mode=ro" % db, uri=True,
+                                  timeout=5)
             con.row_factory = sqlite3.Row
-        except sqlite3.Error:
-            return {}
+        except sqlite3.Error as e:
+            if strict:
+                log.warning("codex goals db %s: %s", db, e)
+            return failed
         try:
             rows = con.execute(
                 "SELECT thread_id, goal_id, objective, status, tokens_used, "
                 "time_used_seconds, created_at_ms, updated_at_ms "
                 "FROM thread_goals").fetchall()
-        except sqlite3.Error:
-            return {}
+        except sqlite3.Error as e:
+            if strict:
+                log.warning("codex goals db %s: %s", db, e)
+            return failed
         finally:
             con.close()
         for r in rows:
@@ -1513,7 +1526,7 @@ class CodexStore:
             con.close()
 
     def get_messages(self, session_id: str, offset: int = None, limit: int = 50,
-                     steps: bool = False):
+                     steps: bool = False, image_sources: bool = False):
         sess = self.get_session(session_id)
         if sess is None:
             return None
@@ -1524,9 +1537,9 @@ class CodexStore:
         t0 = time.perf_counter()
         step_rows = []
         if steps:
-            messages, step_rows = _chain_transcript(segments, want_steps=True)
+            messages, step_rows = _chain_transcript(segments, want_steps=True, image_sources=image_sources)
         else:
-            messages = _chain_transcript(segments)
+            messages = _chain_transcript(segments, image_sources=image_sources)
         t1 = time.perf_counter()
         total = len(messages)
         if offset is None:
@@ -1682,7 +1695,7 @@ def _goal_continuation(ev: dict) -> bool:
             and 'source="goal"' in head)
 
 
-def _chain_transcript(segments, want_steps: bool = False):
+def _chain_transcript(segments, want_steps: bool = False, image_sources: bool = False):
     """Transcript across every rollout a session has been forked into.
 
     Each segment stops where the next one forked off it: those later lines
@@ -1694,7 +1707,9 @@ def _chain_transcript(segments, want_steps: bool = False):
     for seg, (_sid, path, stop) in enumerate(segments):
         got = _build_transcript(Path(path) if path else None,
                                 want_steps=want_steps, stop_line=stop,
-                                base=seg * _SEG_STRIDE, start=len(messages))
+                                base=seg * _SEG_STRIDE,
+                                start=sum(1 for m in messages if not m.get("_image_sources")),
+                                image_sources=image_sources)
         if want_steps:
             messages.extend(got[0])
             step_rows.extend(got[1])
@@ -1704,7 +1719,8 @@ def _chain_transcript(segments, want_steps: bool = False):
 
 
 def _build_transcript(path: Path | None, want_steps: bool = False,
-                      stop_line: int = None, base: int = 0, start: int = 0):
+                      stop_line: int = None, base: int = 0, start: int = 0,
+                      image_sources: bool = False):
     """Coalesce rollout JSONL into [{role, text, ts}] for the phone.
 
     Conversation only (user + assistant) by default. With ``want_steps`` the
@@ -1723,6 +1739,7 @@ def _build_transcript(path: Path | None, want_steps: bool = False,
     step_rows = []
     # call_id → (name, path) so function_call_output can inherit a lang.
     tool_meta = {}
+    extra_images = 0
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             for ln, line in enumerate(f):
@@ -1736,9 +1753,27 @@ def _build_transcript(path: Path | None, want_steps: bool = False,
                     st = _codex_step(ev, gl, tool_meta)
                     if st is not None:
                         step_rows.append((gl, st))
+                if image_sources and ev.get("type") == "response_item":
+                    from ..transcript_images import image_blocks
+                    payload = ev.get("payload") or {}
+                    embedded = image_blocks(payload)
+                    if embedded:
+                        # Keep binary data out of the message API/cache. The
+                        # owner-only HTTP path resolves these references into
+                        # retained attachment ids; shares use the default scan.
+                        ident = str(payload.get("id") or payload.get("call_id") or gl)
+                        msg = {"uuid": "image-" + ident, "role": "assistant", "text": "",
+                               "ts": str(ev.get("timestamp") or ""),
+                               "_image_sources": [{"rollout": str(path), "line": ln, "index": i}
+                                                  for i in range(len(embedded))]}
+                        if want_steps:
+                            msg["_pos"] = gl
+                        messages.append(msg)
+                        extra_images += 1
+                        continue
                 if _goal_continuation(ev):
                     msg = {
-                        "uuid": "g%d" % (start + len(messages)),
+                        "uuid": "g%d" % (start + len(messages) - extra_images),
                         "role": "meta",
                         "ts": str(ev.get("timestamp") or ""),
                         "text": "Goal continuation - codex started this turn",
@@ -1754,7 +1789,7 @@ def _build_transcript(path: Path | None, want_steps: bool = False,
                 ts = str(ev.get("timestamp") or "")
                 prefix = "u" if role == "user" else "a"
                 msg = {
-                    "uuid": "%s%d" % (prefix, start + len(messages)),
+                    "uuid": "%s%d" % (prefix, start + len(messages) - extra_images),
                     "role": role,
                     "ts": ts,
                     "text": text,
@@ -1800,7 +1835,8 @@ def _codex_step(ev: dict, ln: int, tool_meta: dict = None):
                                   _codex_call_detail(args), body, lang=lang,
                                   raw=args)
     if ptype in ("function_call_output", "custom_tool_call_output"):
-        out = p.get("output")
+        from ..transcript_images import text_only_output
+        out = text_only_output(p)
         if not isinstance(out, str):
             try:
                 out = json.dumps(out, indent=1, ensure_ascii=False)

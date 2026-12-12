@@ -24,6 +24,9 @@ import com.bb10d.remote.data.ShellResultDto
 import com.bb10d.remote.data.TitleDto
 import com.bb10d.remote.data.TuiFrameDto
 import com.bb10d.remote.data.UsageDto
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -463,6 +466,16 @@ class DaemonClient(
      * daemon serves it only when the transcript links it and it sits inside
      * the session's working folder; anything else is 404.
      */
+    suspend fun sessionImages(sessionId: String): com.bb10d.remote.data.SessionImagesDto = call(
+        request(url("api/sessions/$sessionId/images")).get().build(),
+        com.bb10d.remote.data.SessionImagesDto.serializer(), timeoutSeconds = 60,
+    )
+
+    suspend fun sessionImage(sessionId: String, imageId: String): ByteArray = rawResponse(
+        request(url("api/sessions/$sessionId/images/$imageId")).get().build(),
+        timeoutSeconds = 60,
+    ).second
+
     suspend fun linkedFile(sessionId: String, path: String): LinkedFile {
         val (headers, bytes) = rawResponse(
             request(url("api/sessions/$sessionId/file", mapOf("path" to path)))
@@ -511,11 +524,13 @@ class DaemonClient(
         effort: String,
         /** Multi-harness root requires this so the daemon routes the turn. */
         provider: String = "",
+        kind: String = "session",
     ): String = parseJobId(
         raw(
             request(url("api/sessions/new")).post(
                 jsonBody(
                     buildJsonObject {
+                        put("kind", kind)
                         put("cwd", cwd)
                         put("prompt", prompt)
                         put("permission_mode", com.bb10d.remote.data.ExecMode.wire(execMode))
@@ -658,58 +673,77 @@ class DaemonClient(
      *
      * Always sets a fixed [Content-Length] body (no chunked encoding) so the
      * daemon never sees "empty upload", and uses a long write timeout for
-     * multi-MB photos over cellular. One automatic retry on transport errors.
+     * multi-MB photos over cellular. Retries interrupted chunks with backoff, preserving the upload ID.
      */
     suspend fun uploadAttachment(
         name: String,
         bytes: ByteArray,
         chunked: Boolean = false,
+        compress: Boolean = false,
+        onProgress: (sent: Int, total: Int) -> Unit = { _, _ -> },
     ): AttachmentDto {
         val safe = name.ifBlank { "file" }
         require(bytes.isNotEmpty()) { "empty file" }
         if (chunked && bytes.size > UPLOAD_CHUNK_BYTES) {
             val id = java.util.UUID.randomUUID().toString().replace("-", "")
             val total = (bytes.size + UPLOAD_CHUNK_BYTES - 1) / UPLOAD_CHUNK_BYTES
-            var last: AttachmentDto? = null
-            for (i in 0 until total) {
-                val from = i * UPLOAD_CHUNK_BYTES
-                val to = minOf(bytes.size, from + UPLOAD_CHUNK_BYTES)
-                last = postAttachmentBytes(
-                    safe,
-                    bytes.copyOfRange(from, to),
-                    mapOf(
-                        "name" to safe,
-                        "upload_id" to id,
-                        "index" to i.toString(),
-                        "total" to total.toString(),
-                    ),
-                )
+            // Bounded workers keep slow request round trips from serializing
+            // the entire file. The daemon accepts chunks in any order.
+            val acknowledged = java.util.concurrent.atomic.AtomicInteger(0)
+            val replies = coroutineScope {
+                List(minOf(4, total)) { worker ->
+                    async {
+                        var complete: AttachmentDto? = null
+                        var i = worker
+                        while (i < total) {
+                            val from = i * UPLOAD_CHUNK_BYTES
+                            val to = minOf(bytes.size, from + UPLOAD_CHUNK_BYTES)
+                            val reply = postAttachmentBytes(
+                                safe, bytes.copyOfRange(from, to),
+                                mapOf("name" to safe, "upload_id" to id,
+                                    "index" to i.toString(), "total" to total.toString()),
+                                compress = compress,
+                            )
+                            onProgress(acknowledged.addAndGet(to - from), bytes.size)
+                            if (reply.path.isNotBlank()) complete = reply
+                            i += 4
+                        }
+                        complete
+                    }
+                }.awaitAll()
             }
-            val done = last
-            if (done == null || done.path.isBlank()) {
-                throw DaemonException(0, "daemon returned no path")
-            }
-            return done
+            return replies.filterNotNull().firstOrNull()
+                ?: throw DaemonException(0, "daemon returned no path")
         }
-        return postAttachmentBytes(safe, bytes, mapOf("name" to safe))
+        val done = postAttachmentBytes(safe, bytes, mapOf("name" to safe), compress)
+        onProgress(bytes.size, bytes.size)
+        return done
     }
 
     private suspend fun postAttachmentBytes(
         name: String,
         bytes: ByteArray,
         query: Map<String, String>,
+        compress: Boolean = false,
     ): AttachmentDto {
+        val zipped = if (compress && bytes.size >= 8192) withContext(Dispatchers.IO) {
+            val out = java.io.ByteArrayOutputStream()
+            java.util.zip.GZIPOutputStream(out).use { it.write(bytes) }
+            out.toByteArray().takeIf { it.size < bytes.size * 0.9 }
+        } else null
+        val wire = zipped ?: bytes
         val body = object : RequestBody() {
             override fun contentType() = OCTET_MEDIA
-            override fun contentLength() = bytes.size.toLong()
+            override fun contentLength() = wire.size.toLong()
             override fun writeTo(sink: okio.BufferedSink) {
-                sink.write(bytes)
+                sink.write(wire)
             }
         }
         val req = request(url("api/attachments", query))
             .post(body)
             .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", bytes.size.toString())
+            .header("Content-Length", wire.size.toString())
+            .apply { if (zipped != null) header("Content-Encoding", "gzip") }
             .build()
         var last: Exception? = null
         repeat(4) { attempt ->
@@ -720,13 +754,24 @@ class DaemonClient(
                     writeTimeoutSeconds = UPLOAD_TIMEOUT_SEC,
                 )
                 return parseAttachment(raw)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: DaemonException) {
                 last = e
-                if (!e.transport || attempt == 3) throw e
-            } catch (e: Exception) {
+                // A fixed-length body interrupted by the tunnel arrives as
+                // HTTP 400. Retry the same upload ID/index so stored chunks
+                // are preserved and this chunk is safely overwritten.
+                val interrupted = e.status == 400 &&
+                    (e.message.startsWith("upload truncated (", ignoreCase = true) ||
+                        e.message.startsWith("empty upload (", ignoreCase = true))
+                val retryable = e.transport || interrupted || e.status == 408 ||
+                    e.status == 429 || e.status in 500..599
+                if (!retryable || attempt == 3) throw e
+            } catch (e: IOException) {
                 last = e
                 if (attempt == 3) throw e
             }
+            delay(500L shl attempt)
         }
         throw last ?: DaemonException(0, "Upload failed", transport = true)
     }

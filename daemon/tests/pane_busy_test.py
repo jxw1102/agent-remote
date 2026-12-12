@@ -174,6 +174,23 @@ crash = "\n".join([
 check("a crash trace with no box is not working", busy(crash) is False)
 check("an empty pane is not working", busy("") is False)
 
+# 2026-11-25: a 3-minute foreground Bash run. Newer Claude Code prints no
+# "esc to interrupt" on the spinner and the input box was off the bottom of
+# the pane; the watchdog read it as a crash and killed a working session.
+long_bash = ("\u23fa Bash(cd ~/work && grep -n Wired README.md)\n"
+             "  \u23bf  capability-matrix7.md\n"
+             "     ~140 lines (24s) 7.5KB\n"
+             "     (ctrl+b ctrl+b (twice) to run in background)\n\n"
+             "\u273d Herding\u2026 (3m 3s \u00b7 \u2193 956 tokens)\n"
+             "  \u23bf  Tip: You have 4 plugins you haven't used lately.\n\n"
+             + "\u2500" * 80 + "\n")
+check("a long Bash run with the box off-screen is working",
+      busy(long_bash) is True)
+check("the spinner alone is working",
+      busy("\u00b7 Cultivating\u2026 (42s \u00b7 \u2193 2.3k tokens)\n") is True)
+check("a finished spinner is not working",
+      busy("\u273b Baked for 6m 33s \u00b7 done 3:57 AM\n") is False)
+
 print("queued messages")
 queued = pane(
     "⏺ Working on it.",

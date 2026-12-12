@@ -5,8 +5,11 @@ import bb.cascades 1.4
 //                       Both always bypass tool permissions.
 //   - model             (--model; claude aliases / grok / codex ids)
 //   - reasoning effort  (grok --effort; hidden when the harness has none)
-// All are app-wide + persisted and apply to every session's next message.
-// Plus the two progress-cue switches (beep / LED), also app-wide.
+// Execution and the cue switches are app-wide. MODEL belongs to the open
+// session: against a daemon that can hold one (>= 2.27, capSessionOptions)
+// the pick is pinned to that session and leaves the others alone, and the
+// dropdown shows what THIS session runs on. Older daemons keep the app-wide
+// behaviour, which is why the footer below says which one is in force.
 Sheet {
     id: sessionSheet
 
@@ -23,7 +26,9 @@ Sheet {
             var name = "" + list[i];
             var opt = Qt.createQmlObject(
                 "import bb.cascades 1.4; Option {}", dd);
-            opt.text = (name == "default") ? qsTr("Default") : name;
+            opt.text = sessionSheet.api && sessionSheet.api.workshopApp
+                    ? (name.indexOf("pro") >= 0 ? "pro" : "flash")
+                    : ((name == "default") ? qsTr("Default") : name);
             opt.value = name;
             dd.add(opt);
             if (name == current)
@@ -47,19 +52,15 @@ Sheet {
                 models = sessionSheet.api.models;
             if (! models || models.length == 0)
                 models = [ "default" ];
-            var mo = sessionSheet.api.modelOverride;
-            // No explicit override: show the model this session last ran on
-            // instead of the list's first entry ("default").
-            var sm = "" + (sessionSheet.api.sessionModel || "");
-            if (mo == "" || mo == "default") {
-                if (sm != "" && sm != "default") {
-                    if (models.indexOf(sm) < 0)
-                        models = models.concat([ sm ]);
-                    mo = sm;
-                } else {
-                    mo = "default";
-                }
-            }
+            // What this session actually runs on: its pin, else the model
+            // it last ran on, else the app-wide override. A session can run
+            // on a model the harness no longer lists, so add it rather than
+            // silently showing the list's first entry instead.
+            var mo = "" + (sessionSheet.api.sessionModelEffective || "");
+            if (mo == "")
+                mo = "default";
+            if (mo != "default" && models.indexOf(mo) < 0)
+                models = models.concat([ mo ]);
             fillDropdown(modelDrop, models, mo);
 
             var efforts = sessionSheet.api.sessionEfforts;
@@ -152,10 +153,19 @@ Sheet {
                 Label {
                     visible: (sessionSheet.api ? sessionSheet.api.sessionCapSetModel : false)
                              && sessionSheet.api.currentSessionId != ""
-                             && sessionSheet.api.sessionModel != ""
-                    text: sessionSheet.api
-                          ? qsTr("This session last ran on %1").arg(sessionSheet.api.sessionModel)
-                          : ""
+                    text: {
+                        var a = sessionSheet.api;
+                        if (! a) return "";
+                        if (a.capSessionOptions)
+                            return a.sessionModelPinned != ""
+                                ? qsTr("This session only. It last ran on %1.")
+                                    .arg(a.sessionModel != "" ? a.sessionModel
+                                                              : qsTr("no model yet"))
+                                : qsTr("This session only.");
+                        return a.sessionModel != ""
+                               ? qsTr("This session last ran on %1").arg(a.sessionModel)
+                               : "";
+                    }
                     multiline: true
                     textStyle.fontSize: FontSize.XXSmall
                     textStyle.color: Color.create("#666666")
@@ -167,7 +177,7 @@ Sheet {
                     bottomMargin: 20
                     onSelectedValueChanged: {
                         if (sessionSheet.ready && sessionSheet.api && selectedValue)
-                            sessionSheet.api.setModelOverride("" + selectedValue);
+                            sessionSheet.api.pinSessionModel("" + selectedValue);
                     }
                 }
 

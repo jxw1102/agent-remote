@@ -10,14 +10,14 @@ namespace agentapi {
 namespace {
 
 constexpr int kMax = 3;
-constexpr int kAccents = 8;
+constexpr int kAccents = 24;
 String g_base[kMax];
 String g_token[kMax];
 int g_count = 0;
 
 // Palettes learned from /api/ping: 0 means "not announced", so the UI keeps
 // its built-in colour (older daemons never send the field).
-struct AccentEntry { String provider; uint32_t rgb; };
+struct AccentEntry { String provider; String label; uint32_t rgb; };
 AccentEntry g_accents[kAccents];
 int g_accentCount = 0;
 
@@ -26,18 +26,20 @@ uint32_t parseHex(const char *s) {
   return (uint32_t)strtoul(s + 1, nullptr, 16);
 }
 
-void rememberAccent(const String &provider, const char *hex) {
+void rememberAccent(const String &provider, const char *hex, const char *label) {
   const uint32_t rgb = parseHex(hex);
   if (!rgb || !provider.length()) return;
   for (int i = 0; i < g_accentCount; ++i) {
     if (g_accents[i].provider == provider) {
       g_accents[i].rgb = rgb;
+      g_accents[i].label = label;
       return;
     }
   }
   if (g_accentCount < kAccents) {
     g_accents[g_accentCount].provider = provider;
     g_accents[g_accentCount].rgb = rgb;
+    g_accents[g_accentCount].label = label;
     ++g_accentCount;
   }
 }
@@ -186,14 +188,21 @@ bool ping(int daemon, String *versionOut, String *errOut) {
   if (!palettes.isNull()) {
     for (JsonPair kv : palettes) {
       const char *accent = kv.value()["accent"] | "";
-      rememberAccent(String(kv.key().c_str()), accent);
+      rememberAccent(String(kv.key().c_str()), accent, kv.value()["label"] | "");
     }
   } else {
     const char *accent = (doc["palette"])["accent"] | "";
     const char *provider = doc["provider"] | "";
-    if (accent[0] && provider[0]) rememberAccent(String(provider), accent);
+    if (accent[0] && provider[0]) rememberAccent(String(provider), accent, doc["palette"]["label"] | "");
   }
   return doc["ok"] | false;
+}
+
+String providerLabel(const String &provider) {
+  for (int i = 0; i < g_accentCount; ++i)
+    if (g_accents[i].provider == provider && g_accents[i].label.length())
+      return g_accents[i].label;
+  return provider;
 }
 
 uint32_t providerAccentRgb(const String &provider) {

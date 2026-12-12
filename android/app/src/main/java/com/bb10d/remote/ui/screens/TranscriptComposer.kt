@@ -98,7 +98,7 @@ internal fun AttachmentChips(
                     Spacer(Modifier.width(6.dp))
                 }
                 Text(
-                    chip.name,
+                    if (chip.uploading) "${chip.name} · ${chip.progress}%" else chip.name,
                     style = MaterialTheme.typography.labelSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

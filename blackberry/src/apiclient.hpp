@@ -7,6 +7,7 @@
 #include <QMap>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QSslError>
 #include <QObject>
 #include <QPointer>
 #include <QSet>
@@ -41,6 +42,7 @@
 #endif
 
 class Chime;
+class Workshop;
 class QNetworkReply;
 class RichPaint;
 namespace bb { namespace system { class SystemPrompt; } }
@@ -145,6 +147,12 @@ class ApiClient : public QObject
     Q_PROPERTY(QString baseUrl READ baseUrl NOTIFY settingsChanged)
     Q_PROPERTY(QString token READ token NOTIFY settingsChanged)
     Q_PROPERTY(bool configured READ configured NOTIFY settingsChanged)
+    Q_PROPERTY(bool workshopApp READ workshopApp CONSTANT)
+    Q_PROPERTY(QObject* workshop READ workshop CONSTANT)
+    Q_PROPERTY(bool loggedIn READ loggedIn NOTIFY loggedInChanged)
+    Q_PROPERTY(bool deviceTestBusy READ deviceTestBusy NOTIFY deviceTestChanged)
+    Q_PROPERTY(QString deviceTestMessage READ deviceTestMessage NOTIFY deviceTestChanged)
+    Q_PROPERTY(QString loginMessage READ loginMessage NOTIFY loggedInChanged)
     // Daemon capabilities (defaults from brand.hpp until /api/ping answers).
     Q_PROPERTY(bool capPermissions READ capPermissions NOTIFY capsChanged)
     Q_PROPERTY(bool capRequiresCwd READ capRequiresCwd NOTIFY capsChanged)
@@ -187,6 +195,14 @@ class ApiClient : public QObject
     Q_PROPERTY(bool sessionCapSetEffort READ sessionCapSetEffort NOTIFY currentSessionChanged)
     // Model the OPEN session last ran on (from its summary; "" if unknown).
     Q_PROPERTY(QString sessionModel READ sessionModel NOTIFY currentSessionChanged)
+    // A model chosen for THIS session and not yet run (daemon >= 2.27).
+    Q_PROPERTY(QString sessionModelPinned READ sessionModelPinned
+               NOTIFY currentSessionChanged)
+    // What the next turn of this session will actually run on: the pin, else
+    // the model it last ran on, else the app-wide override. This is the one
+    // the picker shows and the one `continue` sends.
+    Q_PROPERTY(QString sessionModelEffective READ sessionModelEffective
+               NOTIFY currentSessionChanged)
     // Harness of the open session (claude|grok|codex); drives Session sheet + chrome.
     Q_PROPERTY(QString sessionProvider READ sessionProvider NOTIFY currentSessionChanged)
     // Sent with the next prompt: "" / "default" = daemon default. Persisted;
@@ -224,6 +240,9 @@ class ApiClient : public QObject
     Q_PROPERTY(bool capFocus READ capFocus NOTIFY capsChanged)
     // Session share (agentremoted ≥ 2.7): mint a 7-day read-only URL.
     Q_PROPERTY(bool capShare READ capShare NOTIFY capsChanged)
+    // Daemon >= 2.27: a model can be pinned to ONE session, instead of one
+    // pick per app applied to whichever session happens to be open.
+    Q_PROPERTY(bool capSessionOptions READ capSessionOptions NOTIFY capsChanged)
     Q_PROPERTY(QString shareUrl READ shareUrl NOTIFY shareChanged)
     Q_PROPERTY(QString shareStatus READ shareStatus NOTIFY shareChanged)
     // How many listed rows are in Focus. The drag-down menu shows it so you
@@ -248,6 +267,11 @@ class ApiClient : public QObject
     Q_PROPERTY(int scrollAnchorHint READ scrollAnchorHint NOTIFY messagesChanged)
     Q_PROPERTY(QString transcriptStatus READ transcriptStatus NOTIFY transcriptStatusChanged)
     Q_PROPERTY(QString currentSessionId READ currentSessionId NOTIFY currentSessionChanged)
+    Q_PROPERTY(QString sessionKind READ sessionKind NOTIFY currentSessionChanged)
+    Q_PROPERTY(bool capCoordinatorSessions READ capCoordinatorSessions NOTIFY capsChanged)
+    Q_PROPERTY(QVariantList coordinatorTasks READ coordinatorTasks NOTIFY coordinatorTasksChanged)
+    Q_PROPERTY(QString coordinatorStatus READ coordinatorStatus NOTIFY coordinatorTasksChanged)
+    Q_PROPERTY(int coordinatorRev READ coordinatorRev NOTIFY coordinatorTasksChanged)
     // Process view: the OPEN session also shows the agent's working steps
     // (tool calls, results, thinking) under each message. Per session,
     // persisted, off by default — web/Android/iOS parity.
@@ -271,6 +295,12 @@ class ApiClient : public QObject
     Q_PROPERTY(QVariantMap stepEditItem READ stepEditItem NOTIFY stepEditChanged)
     // Job of the OPEN session only.
     Q_PROPERTY(bool jobRunning READ jobRunning NOTIFY jobRunningChanged)
+    Q_PROPERTY(bool promptSubmitting READ promptSubmitting NOTIFY jobRunningChanged)
+    Q_PROPERTY(int promptAckRev READ promptAckRev NOTIFY jobRunningChanged)
+    Q_PROPERTY(QString promptAckText READ promptAckText NOTIFY jobRunningChanged)
+    Q_PROPERTY(QString recoverableDraft READ recoverableDraft NOTIFY recoveryChanged)
+    Q_PROPERTY(QString recoverableModel READ recoverableModel NOTIFY recoveryChanged)
+    Q_PROPERTY(bool recoveryCreatesSession READ recoveryCreatesSession NOTIFY recoveryChanged)
     // Live "<Agent> is working... 12s" line while a job runs ("" otherwise).
     Q_PROPERTY(QString jobTicker READ jobTicker NOTIFY jobTickerChanged)
     // Daemon-pushed status for the open session (WebSocket /ws/status):
@@ -312,6 +342,7 @@ class ApiClient : public QObject
     Q_PROPERTY(QVariantList questions READ questions NOTIFY questionChanged)
     // Root page pins this to open the New Session sheet for a project.
     Q_PROPERTY(int newSessionRequestRev READ newSessionRequestRev NOTIFY newSessionRequestChanged)
+    Q_PROPERTY(QString newSessionKind READ newSessionKind NOTIFY newSessionRequestChanged)
     Q_PROPERTY(QString newSessionCwd READ newSessionCwd NOTIFY newSessionRequestChanged)
     Q_PROPERTY(QString newSessionProjectName READ newSessionProjectName NOTIFY newSessionRequestChanged)
     // Attachment upload (the "+" button): rev bumps when a file landed on
@@ -367,7 +398,52 @@ public:
     int activeProfileIndex() const { return m_activeProfile; }
     QString baseUrl() const { return m_baseUrl; }
     QString token() const { return m_token; }
-    bool configured() const { return !m_baseUrl.isEmpty() && !m_token.isEmpty(); }
+    bool configured() const {
+#if defined(VARIANT_WORKSHOP)
+        return m_loggedIn && !m_baseUrl.isEmpty();
+#else
+        return !m_baseUrl.isEmpty() && !m_token.isEmpty();
+#endif
+    }
+    bool workshopApp() const {
+#if defined(VARIANT_WORKSHOP)
+        return true;
+#else
+        return false;
+#endif
+    }
+    bool loggedIn() const {
+#if defined(VARIANT_WORKSHOP)
+        return m_loggedIn;
+#else
+        return true;
+#endif
+    }
+    Q_INVOKABLE void login(const QString &email, const QString &password);
+    Q_INVOKABLE bool setWorkshopServer(const QString &url);
+    Q_INVOKABLE void logout();
+    QObject *workshop() const;
+    Q_INVOKABLE void testOnDevice();
+    Q_INVOKABLE void connectDevice();
+    Q_INVOKABLE void disconnectDevice();
+    Q_INVOKABLE void downloadAndInstall();
+    int promptAckRev() const { return m_promptAckRev; }
+    QString promptAckText() const { return m_promptAckText; }
+    QString recoverableDraft() const;
+    QString recoverableModel() const;
+    bool recoveryCreatesSession() const;
+    Q_INVOKABLE void dismissRecoveredDraft(const QString &session);
+    QString deviceTestMessage() const { return m_deviceTestMessage; }
+    bool deviceTestBusy() const { return m_deviceTestBusy; }
+    QString deviceLinkMessage() const { return m_deviceLinkMessage; }
+    bool deviceConnected() const { return m_deviceConnected; }
+    QString downloadMessage() const { return m_downloadMessage; }
+    bool downloadBusy() const { return m_downloadBusy; }
+    Q_PROPERTY(QString deviceLinkMessage READ deviceLinkMessage NOTIFY deviceLinkChanged)
+    Q_PROPERTY(bool deviceConnected READ deviceConnected NOTIFY deviceLinkChanged)
+    Q_PROPERTY(QString downloadMessage READ downloadMessage NOTIFY downloadChanged)
+    Q_PROPERTY(bool downloadBusy READ downloadBusy NOTIFY downloadChanged)
+    QString loginMessage() const { return m_loginMessage; }
     bool capPermissions() const { return m_capPermissions; }
     bool capRequiresCwd() const { return m_capRequiresCwd; }
     bool capSetModel() const { return m_capSetModel; }
@@ -387,6 +463,8 @@ public:
     bool sessionCapSetModel() const;
     bool sessionCapSetEffort() const;
     QString sessionModel() const { return m_sessionModel; }
+    QString sessionModelPinned() const { return m_sessionModelPinned; }
+    QString sessionModelEffective() const;
     QString sessionProvider() const { return m_sessionProvider; }
     QString modelOverride() const { return m_modelOverride; }
     QString effortOverride() const { return m_effortOverride; }
@@ -396,6 +474,7 @@ public:
     bool focusMode() const { return m_focusMode; }
     bool capFocus() const { return m_capFocus; }
     bool capShare() const { return m_capShare; }
+    bool capSessionOptions() const { return m_capSessionOptions; }
     QString shareUrl() const { return m_shareUrl; }
     QString shareStatus() const { return m_shareStatus; }
     int focusCount() const;
@@ -428,8 +507,15 @@ public:
     int scrollAnchorHint() const { return m_scrollAnchor; }
     QString transcriptStatus() const { return m_transcriptStatus; }
     QString currentSessionId() const { return m_currentSessionId; }
+    QString sessionKind() const { return m_sessionKind; }
+    bool capCoordinatorSessions() const { return m_profiles.value(m_activeProfile).toMap().value("caps").toMap().value("coordinator_sessions").toBool(); }
+    QVariantList coordinatorTasks() const { return m_coordinatorTasks; }
+    QString coordinatorStatus() const { return m_coordinatorStatus; }
+    int coordinatorRev() const { return m_coordinatorRev; }
+    Q_INVOKABLE void fetchCoordinatorTasks();
 
     bool jobRunning() const { return m_awaitingJob || !m_jobId.isEmpty(); }
+    bool promptSubmitting() const { return m_awaitingJob && m_jobId.isEmpty(); }
     QString jobTicker() const { return m_jobTicker; }
     QString liveStatusLine() const { return m_liveStatusLine; }
     int queuedCount() const { return m_queued.size() + pendingQueueSize(); }
@@ -462,6 +548,7 @@ public:
     QVariantList questions() const { return m_questions; }
 
     int newSessionRequestRev() const { return m_newSessionRequestRev; }
+    QString newSessionKind() const { return m_newSessionKind; }
     QString newSessionCwd() const { return m_newSessionCwd; }
     QString newSessionProjectName() const { return m_newSessionProjectName; }
 
@@ -479,6 +566,7 @@ public:
     // Page factories (QmlDocument). ComponentDefinition.createObject() is
     // unreliable on BB10 Cascades - GrokRemote abandoned it on device.
     Q_INVOKABLE QObject *createTranscriptPage();
+    Q_INVOKABLE QObject *createWorkshopPage();
     Q_INVOKABLE QObject *createProjectsPage();
     // Surface a QML-side error where the user can see it (sessions status).
     Q_INVOKABLE void reportUiError(const QString &message);
@@ -506,6 +594,7 @@ public:
     Q_INVOKABLE void openSessionRow(int profileIndex, const QString &sessionId);
     // Accent hex for a provider name ("claude"/"grok"/"codex"/"cursor"/other) - the
     // QML profile chips color themselves with this.
+    Q_INVOKABLE QString providerLabel(const QString &provider) const;
     Q_INVOKABLE QString providerAccent(const QString &provider) const;
     // Palette colour from the daemon's /api/ping (palette / palettes), with
     // the built-in ProviderPalette as the fallback for older daemons.
@@ -532,7 +621,14 @@ public:
     Q_INVOKABLE QStringList sessionSlashCommands() const;
 
     Q_INVOKABLE void setPermissionMode(const QString &mode);
+    /** The app-wide model: what a NEW session starts on. */
     Q_INVOKABLE void setModelOverride(const QString &model);
+    /**
+     * Pick the model for the OPEN session. Pinned to that session alone on
+     * a daemon that can hold one (>= 2.27); falls back to the app-wide
+     * default otherwise.
+     */
+    Q_INVOKABLE void pinSessionModel(const QString &model);
     Q_INVOKABLE void setEffortOverride(const QString &effort);
     Q_INVOKABLE void setSoundCues(bool on);
     Q_INVOKABLE void setFocusMode(bool on);
@@ -563,6 +659,11 @@ public:
     // Open an http(s) page in the system browser (the GitHub link on the
     // profile form).
     Q_INVOKABLE void openUrl(const QString &url);
+    Q_INVOKABLE QString featureUrl(const QString &page, const QString &base,
+                                  const QString &token, const QString &session) const;
+    Q_INVOKABLE void retrySessionImage(const QString &imageId);
+    Q_INVOKABLE void saveSessionImage(const QString &source, const QString &name);
+
     // Pairing QR: the web client draws agentremote://profile?url=…&token=…
     // &name=… on its daemon form, and the phone's camera reads it instead of
     // the owner typing a 40-character token. Returns
@@ -580,7 +681,7 @@ public:
     // each keystroke doesn't fire a request; empty text clears immediately.
     Q_INVOKABLE void scheduleSearchSessions(const QString &query);
     Q_INVOKABLE void searchSessions(const QString &query);
-    Q_INVOKABLE void requestNewSession(const QString &cwd, const QString &projectName);
+    Q_INVOKABLE void requestNewSession(const QString &cwd, const QString &projectName, const QString &kind = QString());
     Q_INVOKABLE void openTranscript(const QString &sessionId);
     Q_INVOKABLE void refreshTranscript();
     Q_INVOKABLE void loadOlder();
@@ -593,7 +694,7 @@ public:
     // provider: multi-harness root requires it (claude|grok|codex); empty =
     // single-provider / path-profile daemons.
     Q_INVOKABLE void startNewSession(const QString &cwd, const QString &prompt,
-                                     const QString &provider = QString());
+                                     const QString &provider = QString(), const QString &kind = QString());
     Q_INVOKABLE void stopJob();
     // Upload a picked file to the daemon; attachRev bumps with the path.
     Q_INVOKABLE void uploadAttachment(const QString &fileUrl);
@@ -657,10 +758,17 @@ public:
 public Q_SLOTS:
     // Slot so applicationui can wire Application::fullscreen() to it.
     void refreshSessions();
+    void onLoginFinished();
+    void onWorkshopAttachment(const QString &path);
 
 Q_SIGNALS:
+    void recoveryChanged();
     void settingsChanged();
     void profilesChanged();
+    void loggedInChanged();
+    void deviceTestChanged();
+    void deviceLinkChanged();
+    void downloadChanged();
     void capsChanged();
     void shareChanged();
     void rewindConfirmChanged();
@@ -689,9 +797,11 @@ Q_SIGNALS:
     void attachChanged();
     void dropChanged();
     void tuiChanged();
+    void coordinatorTasksChanged();
     void errorLogChanged();
 
 private Q_SLOTS:
+    void onWorkshopSslErrors(QNetworkReply *reply,const QList<QSslError> &errors);
     void onFinished(QNetworkReply *reply);
     void onRenamePromptFinished(bb::system::SystemUiResult::Type result);
     // Inbox download: the body is written to a .part file as it arrives
@@ -705,6 +815,7 @@ private Q_SLOTS:
     // instead of one per letter.
     void flushTuiText();
     void pollJob();
+    void pollCoordinatorTasks();
     void pollTui();
     void onStatusFrame(const QByteArray &payload);
     // Frames from the unified variant's secondary per-profile streams;
@@ -810,6 +921,9 @@ private:
     void annotateProviderRows(int profileIndex, const QString &provider);
 
     // Paint pipeline (RichPaint / stb_truetype -> cached PNG -> ImageView).
+    void appendCoordinatorAssignments(QVariantList &out);
+    void refreshCoordinatorAssignmentRows();
+    QVariantMap sessionImageItem(const QVariantMap &image);
     void appendMessageItemsFor(QVariantList &out, const QVariantMap &m);
     void appendRenderedBlocks(QVariantList &out, const QVariantList &blocks, bool live);
     QVariantMap renderRichBlock(const QString &rich, int widthPx, bool code, bool heading);
@@ -909,6 +1023,7 @@ private:
     QStringList m_models;
     QStringList m_efforts;
     QString m_sessionModel;
+    QString m_sessionModelPinned;
     QString m_sessionProvider;  // provider of the OPEN session's daemon
     QString m_modelOverride;
     QString m_effortOverride;
@@ -917,6 +1032,7 @@ private:
     bool m_focusMode;
     bool m_capFocus;
     bool m_capShare;
+    bool m_capSessionOptions;
     QString m_shareUrl;
     QString m_shareStatus;
     bool m_ledCues;
@@ -950,6 +1066,15 @@ private:
     int m_scrollAnchor;
     QString m_transcriptStatus;
     QString m_jobEndStatus;
+    QSet<QString> m_imageRequests;
+    QHash<QString, QString> m_imageFailures;
+    QString m_sessionKind;
+    QString m_coordinatorKey;
+    QVariantList m_coordinatorTasks;
+    QString m_coordinatorStatus;
+    int m_coordinatorRev;
+    bool m_coordinatorInFlight;
+    QTimer m_coordinatorTimer;
     QString m_currentSessionId;
 
     // Working directory of the open session (from the sessions list / new
@@ -1002,6 +1127,7 @@ private:
     QSet<QString> m_dismissedQuestionIds;
 
     int m_newSessionRequestRev;
+    QString m_newSessionKind;
     QString m_newSessionCwd;
     QString m_newSessionProjectName;
 
@@ -1036,6 +1162,30 @@ private:
     QString m_goalObjective;
     QString m_goalStatus;
     QString m_goalLine;
+    bool m_loggedIn;
+    bool m_deviceTestBusy;
+    QString m_deviceTestMessage;
+    QString m_deviceLinkMessage;
+    bool m_deviceConnected;
+    QString m_downloadMessage;
+    bool m_downloadBusy;
+    QString m_loginMessage;
+    QString m_deviceIp;
+    QNetworkReply *m_loginReply;
+    class QProcess *m_ssh;
+    bool m_sshStop;
+    QFile *m_artifactFile;
+    QString m_artifactPath;
+    QString m_packageName;
+    int m_localPolls;
+    bool m_localAck;
+    Workshop *m_workshop;
+    int m_promptAckRev;
+    QString m_promptAckText;
+    QVariantMap recoveredDraft() const;
+    void rememberRecoveredDraft(const QVariantMap &draft);
+    void restoreWorkshopSession();
+    void setLoggedIn(bool on);
     bool m_goalWatching;
     void applyGoalRow(const QVariantMap &row);
     qreal m_textScale;

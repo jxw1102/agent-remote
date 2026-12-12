@@ -24,6 +24,18 @@ Page {
     property variant nav
     property string sessionTitle: ""
     property bool ready: false
+    property string submittedDraft: ""
+    property string recoverySession: ""
+    property bool recoveredCreatesSession: false
+    property int ackRevision: transcriptPage.api ? transcriptPage.api.promptAckRev : 0
+    onAckRevisionChanged: {
+        if (transcriptPage.api && transcriptPage.api.workshopApp && submittedDraft != ""
+                && promptField.text.trim() == submittedDraft && transcriptPage.api.promptAckText == submittedDraft) {
+            promptField.text = "";
+            submittedDraft = "";
+            if (recoverySession != "") { transcriptPage.api.dismissRecoveredDraft(recoverySession); recoverySession = ""; }
+        }
+    }
 
     // Property pin: bumping api.messageRev triggers onLiveRevChanged.
     property int liveRev: transcriptPage.api ? transcriptPage.api.messageRev : 0
@@ -110,6 +122,7 @@ Page {
             messagesModel.removeAt(idx);
         else if (act == "replace" && idx < messagesModel.size())
             messagesModel.replace(idx, a.stepEditItem);
+        syncWorkingTail();
     }
 
     // Loading state of the top row. It is a DIFFERENT row type while a page
@@ -161,6 +174,57 @@ Page {
             messagesModel.insert(hasOlderRow ? 1 : 0, items);
     }
 
+    // The transcript's own "still working" row, always the model's last.
+    // The banner sits above the list, so a reader at the bottom of a long
+    // turn saw nothing moving where they were looking. Its text changes
+    // only between working and waiting (no ticking clock), so the row is
+    // not rebuilt every second; the banner keeps the detail and the time.
+    property string workingTailText: workingTailTextNow()
+    function workingTailTextNow() {
+        var a = transcriptPage.api;
+        if (! a || ! (a.jobRunning || a.liveStatusLine != ""))
+            return "";
+        if (a.questionPending || a.permissionPending)
+            return qsTr("Waiting for your answer");
+        return qsTr("%1 is working…").arg(a.agentName);
+    }
+    onWorkingTailTextChanged: {
+        if (ready)
+            syncWorkingTail();
+    }
+
+    function isWorkingRow(i) {
+        return i >= 0 && i < messagesModel.size()
+               && "" + messagesModel.data([ i ]).kind == "working";
+    }
+
+    function syncWorkingTail() {
+        var want = workingTailText;
+        var atEnd = messagesList.atEnd;
+        // A step edit can append after the tail: drop a stray one first.
+        var n = messagesModel.size();
+        if (n >= 2 && isWorkingRow(n - 2))
+            messagesModel.removeAt(n - 2);
+        n = messagesModel.size();
+        var last = isWorkingRow(n - 1);
+        if (want == "") {
+            if (last)
+                messagesModel.removeAt(n - 1);
+            return;
+        }
+        var row = { kind: "working", text: want, rich: "", live: true,
+                    ask: want == qsTr("Waiting for your answer") };
+        if (last) {
+            if ("" + messagesModel.data([ n - 1 ]).text != want)
+                messagesModel.replace(n - 1, row);
+        } else {
+            messagesModel.append(row);
+            if (atEnd)
+                messagesList.scrollToPosition(ScrollPosition.End,
+                                              ScrollAnimation.Default);
+        }
+    }
+
     // The pusher sets `api` after creation completes.
     onApiChanged: {
         if (ready && transcriptPage.api)
@@ -179,6 +243,7 @@ Page {
             messagesModel.append({ kind: a.loadingOlder ? "olderloading" : "older",
                                    text: "", rich: "", live: false });
         messagesModel.append(a.messages);
+        syncWorkingTail();
         // Clearing the model reset the list to the top. A "load older"
         // prepend carries the index of the row the reader was on — scroll
         // it back into view so their place survives the paging.
@@ -197,11 +262,16 @@ Page {
         // session must be open or the text would be silently lost.
         if (! a.jobRunning && a.currentSessionId == "")
             return;
+        if (a.workshopApp && (a.workshop.uploading || a.promptSubmitting))
+            return;
         var prompt = promptField.text.trim();
         if (prompt == "")
             return;
-        a.sendPrompt(prompt);
-        promptField.text = "";
+        if (a.workshopApp) submittedDraft = prompt;
+        if (a.workshopApp && recoverySession == a.currentSessionId && recoveredCreatesSession)
+            a.startNewSession("", prompt, "dsh");
+        else a.sendPrompt(prompt);
+        if (!a.workshopApp) promptField.text = "";
     }
 
     onCreationCompleted: {
@@ -215,8 +285,26 @@ Page {
     titleBar: TitleBar {
         kind: TitleBarKind.FreeForm
         kindProperties: FreeFormTitleBarKindProperties {
+            // Fill the bar's whole height and dock the row in its middle:
+            // a StackLayout put the row at the top of the bar, leaving the
+            // title sitting high with empty space under it.
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
+                verticalAlignment: VerticalAlignment.Fill
+                layout: DockLayout {}
+                WorkshopHeader {
+                    visible: transcriptPage.api ? transcriptPage.api.workshopApp : false
+                    api: transcriptPage.api
+                    selected: "chat"
+                    onSelectedTab: {
+                        if (transcriptPage.nav) transcriptPage.nav.showWorkshopTab(tab);
+                    }
+                    onSettingsRequested: workshopSessionSheet.show()
+                }
+                Container {
+                visible: transcriptPage.api ? !transcriptPage.api.workshopApp : true
+                horizontalAlignment: HorizontalAlignment.Fill
+                verticalAlignment: VerticalAlignment.Center
                 leftPadding: 16
                 rightPadding: 4
                 topPadding: 6
@@ -245,6 +333,7 @@ Page {
                         if (transcriptPage.nav)
                             transcriptPage.nav.pop();
                     }
+                }
                 }
             }
         }
@@ -390,6 +479,9 @@ Page {
             // not count as asking for more. The "older" row stays as a tap
             // fallback, for a transcript short enough never to scroll.
             property bool olderArmed: false
+            // Kept by the scroll handler: the working row follows only a
+            // reader already at the end.
+            property bool atEnd: true
 
             // Brand theme bridged to the item components (they can't see
             // the page's `api` pin - GrokRemote lesson).
@@ -422,6 +514,7 @@ Page {
                     }
                 },
                 ListScrollStateHandler {
+                    onAtEndChanged: messagesList.atEnd = atEnd
                     onAtBeginningChanged: {
                         if (! atBeginning)
                             messagesList.olderArmed = true;
@@ -444,6 +537,14 @@ Page {
                 var k = "" + item.kind;
                 if (k == "older")
                     messagesList.loadOlderNow();
+                else if (k == "assignment") {
+                    taskDetails.task = item.task;
+                    taskDetails.open();
+                }
+                else if (k == "sessionimage") {
+                    if (item.imgPath != "") sessionImageSheet.show(item);
+                    else if (item.api) item.api.retrySessionImage("" + item.imageId);
+                }
                 else if (k == "step" && item.api)
                     item.api.toggleStep("" + item.stepRef);
             }
@@ -457,8 +558,8 @@ Page {
                 if (k == "older" || k == "olderloading"
                         || k == "gap" || k == "hr" || k == "user"
                         || k == "meta" || k == "h" || k == "li" || k == "code"
-                        || k == "paintimg" || k == "th" || k == "tr"
-                        || k == "step" || k == "stepbody")
+                        || k == "paintimg" || k == "sessionimage" || k == "assignment" || k == "th" || k == "tr"
+                        || k == "step" || k == "stepbody" || k == "working")
                     return k;
                 return "p";
             }
@@ -518,6 +619,48 @@ Page {
                                 textStyle.fontSize: FontSize.Small
                                 textStyle.color: Color.create("#9a9a9a")
                             }
+                        }
+                    }
+                },
+                ListItemComponent {
+                    type: "working"
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        preferredWidth: ListItem.view
+                                        ? ListItem.view.rowWidth : 720
+                        background: Color.create("#121212")
+                        leftPadding: 12
+                        topPadding: 10
+                        bottomPadding: 10
+                        layout: StackLayout {
+                            orientation: LayoutOrientation.LeftToRight
+                        }
+                        // Accent rule on the left, like the meta rows' quote
+                        // bar on the other clients.
+                        Container {
+                            preferredWidth: 3
+                            minWidth: 3
+                            verticalAlignment: VerticalAlignment.Fill
+                            background: Color.create(ListItemData.ask
+                                                     ? "#e0b050"
+                                                     : (ListItem.view ? ListItem.view.accent
+                                                                      : "#00A8DF"))
+                            rightMargin: 12
+                        }
+                        ActivityIndicator {
+                            verticalAlignment: VerticalAlignment.Center
+                            preferredWidth: 32
+                            preferredHeight: 32
+                            rightMargin: 12
+                            running: true
+                        }
+                        Label {
+                            verticalAlignment: VerticalAlignment.Center
+                            text: ListItemData.text
+                            textFormat: TextFormat.Plain
+                            textStyle.fontSize: FontSize.Small
+                            textStyle.color: Color.create(ListItemData.ask
+                                                          ? "#e0b050" : "#9a9a9a")
                         }
                     }
                 },
@@ -764,6 +907,77 @@ Page {
                 // Paint row: rich block pre-rendered to PNG by RichPaint
                 // (stb_truetype). Plain ImageView - the safe half of the
                 // paint approach (RichProbe: PNG+ImageView never crashed).
+                // Assignment results are transcript rows produced only for
+                // the coordinator session owning them. Normal sessions never
+                // receive this row type.
+                ListItemComponent {
+                    type: "assignment"
+                    Container {
+                        preferredWidth: ListItem.view ? ListItem.view.rowWidth : 720
+                        leftPadding: 20
+                        rightPadding: 20
+                        topPadding: 12
+                        bottomPadding: 12
+                        background: Color.create("#19161f")
+                        Label {
+                            text: ListItemData.task.title
+                            textFormat: TextFormat.Plain
+                            textStyle.fontWeight: FontWeight.Bold
+                            textStyle.fontSize: FontSize.Small
+                            textStyle.color: Color.create("#c4b5fd")
+                        }
+                        Label {
+                            text: ListItemData.task.provider + " · " + (ListItemData.task.status == "done" ? qsTr("Finished") : (ListItemData.task.phase || ListItemData.task.status))
+                            textFormat: TextFormat.Plain
+                            textStyle.fontSize: FontSize.XSmall
+                            textStyle.color: Color.create("#aab8ca")
+                        }
+                        Label {
+                            text: ListItemData.task.error || ListItemData.task.result || ListItemData.task.instruction
+                            textFormat: TextFormat.Plain
+                            multiline: true
+                            autoSize.maxLineCount: 2
+                            textStyle.fontSize: FontSize.XSmall
+                            textStyle.color: Color.create("#c9d2df")
+                        }
+                    }
+                },
+                ListItemComponent {
+                    type: "sessionimage"
+                    Container {
+                        id: inlineImage
+                        preferredWidth: ListItem.view ? ListItem.view.rowWidth : 720
+                        leftPadding: 16
+                        rightPadding: 16
+                        topPadding: 12
+                        bottomPadding: 12
+                        background: Color.create("#121212")
+                        ImageView {
+                            imageSource: ListItemData.imgPath
+                            visible: ListItemData.imgPath != ""
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            preferredWidth: inlineImage.preferredWidth - 32
+                            preferredHeight: ListItemData.imageWidth > 0
+                                ? Math.min(600, preferredWidth * ListItemData.imageHeight / ListItemData.imageWidth) : 300
+                            scalingMethod: ScalingMethod.AspectFit
+                        }
+                        ActivityIndicator {
+                            visible: ListItemData.imgPath == "" && ListItemData.imageError == ""
+                            running: visible
+                            preferredWidth: 64
+                            preferredHeight: 64
+                            horizontalAlignment: HorizontalAlignment.Center
+                        }
+                        Label {
+                            visible: ListItemData.imgPath == "" || ListItemData.text != ""
+                            text: ListItemData.imageError != "" ? ListItemData.imageError
+                                : ListItemData.imgPath == "" ? qsTr("Loading image…") : ListItemData.text
+                            multiline: true
+                            textStyle.color: Color.create("#c9d2df")
+                            textStyle.fontSize: FontSize.XSmall
+                        }
+                    }
+                },
                 ListItemComponent {
                     type: "paintimg"
                     Container {
@@ -1357,6 +1571,25 @@ Page {
             }
         }
 
+        Label {
+            text: transcriptPage.api && transcriptPage.api.workshopApp ? transcriptPage.api.workshop.status : ""
+            visible: transcriptPage.api ? transcriptPage.api.workshopApp && text != "" : false
+            textStyle.color: Color.create("#a9bac3")
+            textStyle.fontSize: FontSize.XSmall
+            multiline: true
+        }
+        Button {
+            text: promptField.text.length > 0 ? qsTr("Clear your draft to restore the interrupted request") : (transcriptPage.api && transcriptPage.api.recoveryCreatesSession ? qsTr("Restore draft for a new session") : qsTr("Restore interrupted draft"))
+            visible: transcriptPage.api ? (transcriptPage.api.workshopApp && transcriptPage.api.currentSessionId != "" && transcriptPage.api.recoverableDraft != "") : false
+            enabled: promptField.text.length == 0 && transcriptPage.api && !transcriptPage.api.jobRunning
+            horizontalAlignment: HorizontalAlignment.Fill
+            onClicked: {
+                recoverySession = transcriptPage.api.currentSessionId;
+                recoveredCreatesSession = transcriptPage.api.recoveryCreatesSession;
+                promptField.text = transcriptPage.api.recoverableDraft;
+                if (transcriptPage.api.recoverableModel != "") workshopModelPicker.selectedValue = transcriptPage.api.recoverableModel;
+            }
+        }
         // Compose strip (GrokRemote: near-black well, Enter sends).
         // "+" attaches a file. Slash commands are typed directly; the
         // client validates them against the daemon's list before sending.
@@ -1384,6 +1617,24 @@ Page {
                 onClicked: filePicker.open()
             }
 
+            DropDown {
+                id: workshopModelPicker
+                visible: transcriptPage.api ? transcriptPage.api.workshopApp : false
+                preferredWidth: 190
+                maxWidth: 190
+                title: ""
+                options: [
+                    Option { text: "flash"; value: "deepseek-flash"; selected: true },
+                    Option { text: "pro"; value: "deepseek-v4-pro" }
+                ]
+                onSelectedValueChanged: {
+                    // A session is open here, so this is that session's
+                    // model, not the app's: pin it rather than re-pointing
+                    // every other session on the daemon.
+                    if (transcriptPage.api && transcriptPage.api.workshopApp)
+                        transcriptPage.api.pinSessionModel("" + selectedValue);
+                }
+            }
             TextArea {
                 id: promptField
                 // Drop the default gray input frame - sit flat on the compose
@@ -1391,6 +1642,7 @@ Page {
                 backgroundVisible: false
                 hintText: {
                     var a = transcriptPage.api;
+                    if (a && a.workshopApp && a.promptSubmitting) return qsTr("Submitting request…");
                     if (! a || ! a.jobRunning)
                         return a ? qsTr("Message %1...").arg(a.agentName) : "";
                     if (! a.queueSupported)
@@ -1401,7 +1653,7 @@ Page {
                 }
                 minHeight: 64
                 maxHeight: 220
-                maximumLength: 8000
+                maximumLength: transcriptPage.api && transcriptPage.api.workshopApp ? 200000 : 8000
                 layoutProperties: StackLayoutProperties { spaceQuota: 1 }
                 // Stays enabled while a job runs - prompts queue (TUI parity).
                 enabled: transcriptPage.api
@@ -1419,6 +1671,9 @@ Page {
     }
 
     attachedObjects: [
+        CoordinatorTaskSheet { id: taskDetails },
+        SessionImageSheet { id: sessionImageSheet; api: transcriptPage.api },
+        WorkshopSettings { id: workshopSessionSheet; api: transcriptPage.api },
         ArrayDataModel {
             id: messagesModel
         },

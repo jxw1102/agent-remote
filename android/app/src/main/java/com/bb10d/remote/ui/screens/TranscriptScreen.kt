@@ -297,7 +297,7 @@ private fun TranscriptScreenBody(
                     title = {
                         Column {
                             Text(
-                                text = session?.title?.ifBlank { null } ?: "Session",
+                                text = (if (session?.kind == "coordinator") "Coordinator · " else "") + (session?.title?.ifBlank { null } ?: "Session"),
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -308,7 +308,7 @@ private fun TranscriptScreenBody(
                                     text = buildSubtitle(
                                         profile?.displayName.orEmpty(),
                                         session?.cwd.orEmpty(),
-                                        accent.label,
+                                        com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(harness),
                                     ),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = pal.dim,
@@ -438,7 +438,7 @@ private fun TranscriptScreenBody(
                     toolDetail = live?.toolDetail.orEmpty(),
                     elapsed = live?.elapsedS ?: 0,
                     accent = accent.tint,
-                    agent = accent.label,
+                    agent = com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(harness),
                 )
                 Hairline()
             }
@@ -495,6 +495,11 @@ private fun TranscriptScreenBody(
                                 onLongPress = { actionItem = item },
                                 openSteps = openSteps,
                                 onToggleStep = vm::toggleStep,
+                                images = {
+                                    item.images.forEach { image ->
+                                        SessionImageCard(image, ref.key, vm::loadImage)
+                                    }
+                                },
                             )
                         }
                         if (jobState.running) {
@@ -507,7 +512,7 @@ private fun TranscriptScreenBody(
                                         live?.phase.orEmpty(),
                                         live?.phaseDetail.orEmpty(),
                                         live?.tool.orEmpty().ifEmpty { jobState.toolLine },
-                                        accent.label,
+                                        com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(harness),
                                     ),
                                     elapsed = if (waiting) 0 else live?.elapsedS ?: 0,
                                     color = if (waiting) palette.warn else accent.tint,

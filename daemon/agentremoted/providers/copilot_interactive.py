@@ -12,8 +12,8 @@ Escape, restart adoption, fleet cap) and replaces what is Copilot-specific:
     same log the store reads. A turn is over when an assistant message with
     no tool requests has been followed by ``assistant.turn_end``.
 
-Interactive is auto-approve (``--allow-all-tools``): a permission panel would
-render in a pane nobody can see.
+Interactive uses ``--allow-all-tools``. Remaining path and URL approvals
+are forwarded through the client question channel.
 """
 
 from __future__ import annotations
@@ -22,11 +22,15 @@ import hashlib
 import json
 import logging
 import os
+import re
+import threading
 import shlex
 import subprocess
 import time
 import uuid
 from pathlib import Path
+
+from .. import priority as _priority
 
 from ..config import CONFIG_DIR, ensure_tmux_server
 from ..live_tui import TUI_COLS, TUI_ROWS
@@ -78,8 +82,44 @@ def pane_ready(text: str) -> bool:
     return has_prompt and (_IDLE_MARKER in text or pane_busy(text))
 
 
+def permission_panel(text: str) -> dict:
+    """Only a live, bottommost Copilot approval dialog, never scrollback."""
+    rows = [r.strip().strip("│ ") for r in text.splitlines() if r.strip()]
+    # Box borders may follow the footer; other content means it was answered.
+    while rows and all(c in "╰╯─ " for c in rows[-1]):
+        rows.pop()
+    if not rows or not all(m in rows[-1].lower()
+                           for m in ("to navigate", "enter to select", "esc to cancel")):
+        return {}
+    starts = [i for i, r in enumerate(rows)
+              if r.startswith("Allow ") or r == "Confirm folder trust"]
+    if not starts:
+        return {}
+    rows = rows[starts[-1]:]
+    options, selected, first = [], None, None
+    for i, row in enumerate(rows):
+        match = re.fullmatch(r"(❯)?\s*(\d+)\.\s+(.+)", row)
+        if match:
+            if int(match[2]) != len(options) + 1:
+                return {}
+            if first is None:
+                first = i
+            if match[1]:
+                selected = len(options)
+            options.append({"label": match[3], "description": ""})
+    if len(options) < 2 or selected is None:
+        return {}
+    body = "\n".join(r for r in rows[:first]
+                     if r and not all(c in "╭╮╰╯─│ " for c in r))
+    return {"question": body, "header": "Permission",
+            "blocks": markdown_to_blocks(body), "options": options,
+            "multi_select": False, "selected": selected}
+
+
 class CopilotInteractiveManager(CodexInteractiveManager):
     """Own detached tmux panes for Copilot sessions."""
+
+    goal_watcher = False  # goals are Codex's alone
 
     # -- registry (own file + prefix; the Codex base would read codex's) ----
 
@@ -182,6 +222,7 @@ class CopilotInteractiveManager(CodexInteractiveManager):
     # -- launch ---------------------------------------------------------------
 
     def _launch(self, tui: _Tui, resume_sid: str, model: str,
+                effort: str = "",
                 timeout_s: float = _START_TIMEOUT_S) -> str:
         sid = resume_sid or str(uuid.uuid4())
         exists = (self._store_for_tui(tui).root / sid / "events.jsonl").is_file()
@@ -191,6 +232,8 @@ class CopilotInteractiveManager(CodexInteractiveManager):
         parts += ["--resume", sid] if exists else ["--session-id", sid]
         if model and model not in ("", "default", "auto"):
             parts += ["--model", model]
+        if effort and effort != "default":
+            parts += ["--reasoning-effort", effort]
 
         env = copilot_env(self.config)
         extra = getattr(self.config, "copilot_env", None) or {}
@@ -211,7 +254,8 @@ class CopilotInteractiveManager(CodexInteractiveManager):
         try:
             r = self._tmux("new-session", "-d", "-s", tui.name,
                            "-x", str(TUI_COLS), "-y", str(TUI_ROWS),
-                           "-c", launch_cwd, shell_cmd)
+                           "-c", launch_cwd,
+                           _priority.agent_shell(shell_cmd))
         except OSError as e:
             return "tmux not available: %s" % e
         except subprocess.TimeoutExpired:
@@ -286,6 +330,50 @@ class CopilotInteractiveManager(CodexInteractiveManager):
                 return
             time.sleep(_POLL_S)
         log.warning("Copilot TUI %s: submit not confirmed", tui.name)
+
+    def _maybe_answer_panel(self, job, tui: _Tui) -> bool:
+        state = job.runner_state
+        thread = state.get("permission_thread")
+        if thread and thread.is_alive():
+            return False
+        now = time.time()
+        if now - state.get("permission_tick", 0) < 1:
+            return False
+        state["permission_tick"] = now
+        panel = permission_panel(self._pane_text(tui.name))
+        if not panel:
+            return False
+        thread = threading.Thread(target=self._answer_permission_panel,
+                                  args=(job, tui, panel), daemon=True)
+        state["permission_thread"] = thread
+        thread.start()
+        return True
+
+    def _answer_permission_panel(self, job, tui: _Tui, panel: dict):
+        def current():
+            candidate = permission_panel(self._pane_text(tui.name))
+            return candidate if (candidate and candidate["question"] == panel["question"]
+                                 and candidate["options"] == panel["options"]) else {}
+
+        timeout = float(getattr(self.config, "question_timeout", 0) or 0) or None
+        payload = {k: v for k, v in panel.items() if k != "selected"}
+        job.set_phase("asking", "permission request")
+        answers = job.request_question([payload], timeout, abort_when=lambda: not current())
+        fresh = current()
+        if not fresh or job.status in ("stopped", "done", "error"):
+            return
+        labels = [o["label"] for o in panel["options"]]
+        picks = answers[0] if answers else []
+        try:
+            if not picks or picks[0] not in labels:
+                self._tmux("send-keys", "-t", tui.name, "Escape")
+                return
+            delta = labels.index(picks[0]) - fresh["selected"]
+            keys = (["Down"] * delta if delta >= 0 else ["Up"] * -delta) + ["Enter"]
+            self._tmux("send-keys", "-t", tui.name, *keys)
+            job.set_phase("thinking", "")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log.warning("Copilot permission input failed: %s", e)
 
     def _poll_rollout(self, job, tui: _Tui) -> bool:
         path = tui.rollout_path or self._events_for(tui)

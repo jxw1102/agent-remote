@@ -16,18 +16,30 @@
 set -euo pipefail
 
 VARIANT="${1:-unified}"
-if [[ "$VARIANT" == "all" || "$VARIANT" == "unified" ]]; then
+if [[ "$VARIANT" == "workshop" ]]; then
+  TARGET=CyberBerry
+  BAR=Workshop
+elif [[ "$VARIANT" == "all" || "$VARIANT" == "unified" ]]; then
   VARIANT=unified
+  TARGET=AgentRemote
 elif [[ "$VARIANT" == "grok" || "$VARIANT" == "claude" ]]; then
   echo "note: single-provider $VARIANT bars are retired; building AgentRemote (unified)" >&2
   VARIANT=unified
+  TARGET=AgentRemote
 else
-  echo "usage: $0 [unified|all]" >&2
+  echo "usage: $0 [unified|workshop|all]" >&2
   exit 2
 fi
-TARGET=AgentRemote
+BAR="${BAR:-$TARGET}"
 
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# Cascades QML only parses on the phone; catch syntax/type errors before packaging.
+echo "[build] validating QML against device types"
+python3 "$APP_DIR/tools/check-qml.py" "$APP_DIR"/assets/*.qml || {
+  echo "FATAL: QML validation failed - fix the errors above before delivering a bar" >&2
+  exit 3
+}
 WS_DIR="$(cd "$APP_DIR/../.." && pwd)"
 # Shared helper sources (socks10808): ../../third_party in the monorepo,
 # ../third_party in the public mirror.
@@ -96,7 +108,7 @@ sed -i "s|^SOCKS10808_ROOT = .*|SOCKS10808_ROOT = /tmp/third_party/socks10808|" 
 SPEC=blackberry-armv7le-qcc
 [ -d "$QNX_TARGET/usr/share/qt4/mkspecs/$SPEC" ] || SPEC=blackberry-armle-v7-qcc
 log "mkspec: $SPEC"
-qmake -spec "$SPEC" CONFIG+=device CONFIG+=release CONFIG-=debug "VARIANT=__VARIANT__" app.pro
+qmake -spec "$SPEC" CONFIG+=device CONFIG+=release CONFIG-=debug "VARIANT=__VARIANT__" "WORKSHOP_SERVER_URL=https://69.10.41.70:8443" app.pro
 if [ -f Makefile.Release ]; then make -f Makefile.Release -j2; else make -j2; fi
 
 BIN=""
@@ -146,16 +158,19 @@ for IMG in $IMAGES; do
         -v "$THIRD_PARTY":/third_party:ro \
         -v "$OUTDIR":/out \
         "$IMG" bash -c "$INNER"; then
-        echo "OK: $OUTDIR/$TARGET.bar (built in $IMG)"
-        ls -la "$OUTDIR/$TARGET.bar"
+        if [[ "$BAR" != "$TARGET" ]]; then
+            mv "$OUTDIR/$TARGET.bar" "$OUTDIR/$BAR.bar"
+        fi
+        echo "OK: $OUTDIR/$BAR.bar (built in $IMG)"
+        ls -la "$OUTDIR/$BAR.bar"
         # ~/Public is the sideload pickup folder (and the Claude daemon's
         # drop dir, so the phone can fetch its own next build). Copying here
         # keeps it from ever holding a stale bar. PUBLIC_DIR= to override,
         # PUBLIC_DIR="" to skip.
         PUBLIC_DIR="${PUBLIC_DIR-$HOME/Public}"
         if [[ -n "$PUBLIC_DIR" && -d "$PUBLIC_DIR" ]]; then
-            cp "$OUTDIR/$TARGET.bar" "$PUBLIC_DIR/"
-            echo "OK: copied to $PUBLIC_DIR/$TARGET.bar"
+            cp "$OUTDIR/$BAR.bar" "$PUBLIC_DIR/"
+            echo "OK: copied to $PUBLIC_DIR/$BAR.bar"
         fi
         exit 0
     fi

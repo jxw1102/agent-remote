@@ -123,6 +123,13 @@ cat > "$PLIST" <<EOF
         <key>HOME</key>
         <string>$HOME</string>
     </dict>
+    <!-- Highest CPU priority and no background throttling, so the daemon
+         answers on a busy Mac. Its children are started back at nice 0
+         (agentremoted/priority.py). -->
+    <key>Nice</key>
+    <integer>-20</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

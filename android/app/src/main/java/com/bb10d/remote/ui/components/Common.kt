@@ -55,12 +55,12 @@ fun ProviderChip(
     modifier: Modifier = Modifier,
     compact: Boolean = false,
 ) {
-    val accent = Accent.forProvider(provider)
+    val tint = com.bb10d.remote.ui.theme.DaemonVocabulary.providerTint(provider)
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
-            .background(accent.tint.copy(alpha = 0.14f))
-            .border(1.dp, accent.tint.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+            .background(tint.copy(alpha = 0.14f))
+            .border(1.dp, tint.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
             .padding(horizontal = 6.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -68,13 +68,13 @@ fun ProviderChip(
             Modifier
                 .size(6.dp)
                 .clip(CircleShape)
-                .background(accent.tint),
+                .background(tint),
         )
         Spacer(Modifier.width(5.dp))
         Text(
-            text = if (compact) accent.label else profileName.ifBlank { accent.label },
+            text = if (compact) com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(provider) else profileName.ifBlank { com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(provider) },
             style = MaterialTheme.typography.labelSmall,
-            color = accent.tint,
+            color = tint,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

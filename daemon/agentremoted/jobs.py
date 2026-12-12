@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 
+from . import priority as _priority
 from . import procutil
 from . import projects
 from .config import CONFIG_DIR
@@ -878,13 +879,15 @@ class JobManager:
                 else:
                     popen_kw["cwd"] = job.cwd
             if iso.get("preexec_fn"):
-                popen_kw["preexec_fn"] = iso["preexec_fn"]
+                popen_kw["preexec_fn"] = _priority.chain(iso["preexec_fn"])
             popen_kw["env"] = _accounts.isolation_env(env, job.isolate_root)
             # macOS: seatbelt so absolute paths cannot walk out of the root
             # (chroot alone needs euid 0; HOME rewrite is not enough).
             cmd = _accounts.isolate_argv(cmd, job.isolate_root)
         # Windows runs npm shims (.cmd) through cmd.exe; POSIX unchanged.
         cmd = procutil.argv_for(cmd)
+        # The agent runs at normal priority, not at the daemon's.
+        popen_kw.setdefault("preexec_fn", _priority.as_agent)
         try:
             proc = subprocess.Popen(cmd, **popen_kw)
         except OSError as e:

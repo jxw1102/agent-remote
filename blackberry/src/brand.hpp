@@ -61,6 +61,36 @@
 // Grok has no local /api/usage - the menu opens the web usage page instead.
 #define BRAND_USAGE_URL       "https://grok.com/?_s=usage"
 
+#elif defined(VARIANT_WORKSHOP)
+
+#define BRAND_APP_NAME        "Workshop"
+#define BRAND_AGENT_NAME      "The agent"
+#define BRAND_VERSION         "1.1.0"
+#define BRAND_SETTINGS_ORG    "bb10d"
+#define BRAND_SETTINGS_APP    "CyberBerry"
+#ifndef WORKSHOP_SERVER_URL
+#define WORKSHOP_SERVER_URL "https://69.10.41.70:8443"
+#endif
+#define BRAND_DEFAULT_URL     WORKSHOP_SERVER_URL
+#define BRAND_DEFAULT_TOKEN   ""
+#define BRAND_ACCENT_COLOR    "#00A8DF"
+#define BRAND_BANNER_BG       "#102128"
+#define BRAND_BANNER_TEXT     "#82dcff"
+#define BRAND_USER_WELL       "#2a2a2a"
+#define BRAND_LIVE_WELL       "#14161a"
+#define BRAND_RICH_INLINE     "#67e8f9"
+#define BRAND_RICH_HEADING    "#c678dd"
+#define BRAND_META_THOUGHT    "#9a8fb0"
+#define BRAND_LED_STATUS      bb::device::LedColor::Magenta
+#define BRAND_CRASH_FILE      "/cyberberry-crash.txt"
+#define BRAND_CRASH_PREV_FILE "/cyberberry-crash-prev.txt"
+#define BRAND_UI_ERROR_FILE   "/cyberberry-ui-error.txt"
+#define BRAND_DEFAULT_CAP_PERMISSIONS false
+#define BRAND_DEFAULT_CAP_REQUIRES_CWD false
+#define BRAND_DEFAULT_PERMISSION_MODE "headless"
+#define BRAND_EXEC_MIGRATION  1
+#define BRAND_USAGE_URL       ""
+
 #elif defined(VARIANT_UNIFIED)
 
 /*
@@ -74,7 +104,7 @@
 
 #define BRAND_APP_NAME        "Agent Remote"
 #define BRAND_AGENT_NAME      "Agent"
-#define BRAND_VERSION         "3.0.2"
+#define BRAND_VERSION         "3.4.5"
 // Fresh settings scope: this is a NEW app id, installed alongside the
 // single-provider ones. (QSettings are per-app sandboxes on BB10, so the
 // old apps' profiles cannot be imported - they are re-entered once.)

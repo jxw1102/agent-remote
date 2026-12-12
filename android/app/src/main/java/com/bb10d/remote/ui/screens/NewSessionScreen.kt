@@ -107,6 +107,7 @@ fun NewSessionScreen(
 
     var cwd by remember(profile?.id) { mutableStateOf("") }
     var prompt by remember { mutableStateOf("") }
+    var coordinator by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
 
     LaunchedEffect(profile?.id) {
@@ -114,7 +115,7 @@ fun NewSessionScreen(
     }
 
     val caps = profile?.caps
-    val cwdRequired = caps?.requiresCwd(activeHarness) ?: true
+    val cwdRequired = (caps?.requiresCwd(activeHarness) ?: true) && !coordinator
     val canStart = profile != null && prompt.isNotBlank() && !starting &&
         (!cwdRequired || cwd.isNotBlank())
 
@@ -183,7 +184,7 @@ fun NewSessionScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         harnesses.ifEmpty { listOf("claude", "grok") }.forEach { h ->
-                            val hAccent = Accent.forProvider(h)
+                            val hTint = com.bb10d.remote.ui.theme.DaemonVocabulary.providerTint(h)
                             val selected = h == activeHarness
                             FilterChip(
                                 selected = selected,
@@ -191,10 +192,10 @@ fun NewSessionScreen(
                                     vm.selectHarness(h)
                                     cwd = ""
                                 },
-                                label = { Text(hAccent.label) },
+                                label = { Text(com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(h)) },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = hAccent.tint.copy(alpha = 0.22f),
-                                    selectedLabelColor = hAccent.tint,
+                                    selectedContainerColor = hTint.copy(alpha = 0.22f),
+                                    selectedLabelColor = hTint,
                                 ),
                             )
                         }
@@ -254,11 +255,17 @@ fun NewSessionScreen(
 
                 Hairline(modifier = Modifier.padding(top = 12.dp))
 
+                if (caps?.coordinatorSessions == true) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.Checkbox(checked = coordinator, onCheckedChange = { coordinator = it })
+                        Text("Coordinator session")
+                    }
+                }
                 SectionLabel("First message")
                 OutlinedTextField(
                     value = prompt,
                     onValueChange = { prompt = it },
-                    placeholder = { Text("What should ${accent.label} do?") },
+                    placeholder = { Text("What should ${com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(activeHarness)} do?") },
                     minLines = 4,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -288,7 +295,7 @@ fun NewSessionScreen(
             ) {
                 Text(
                     text = profile?.let {
-                        val h = Accent.forProvider(activeHarness).label
+                        val h = com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(activeHarness)
                         "${it.displayName} · $h · ${ExecMode.short(vm.execModeFor(it, activeHarness))}"
                     }.orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
@@ -301,7 +308,7 @@ fun NewSessionScreen(
                 Button(
                     onClick = {
                         val target = profile ?: return@Button
-                        vm.start(target, cwd.trim(), prompt.trim()) { jobId, provider ->
+                        vm.start(target, cwd.trim(), prompt.trim(), if (coordinator && caps?.coordinatorSessions == true) "coordinator" else "session") { jobId, provider ->
                             onStarted(target.id, jobId, provider)
                         }
                     },
@@ -329,10 +336,10 @@ private fun ProfileChoice(profile: Profile, selected: Boolean, onClick: () -> Un
     )
     val pal = palette
     val harnessLine = if (hs.size > 1) {
-        hs.joinToString(" · ") { Accent.forProvider(it).label }
+        hs.joinToString(" · ") { com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(it) }
     } else {
-        accent.label.takeIf { profile.provider.isNotEmpty() || hs.isNotEmpty() }
-            ?: hs.firstOrNull()?.let { Accent.forProvider(it).label }
+        com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(profile.provider).takeIf { profile.provider.isNotEmpty() || hs.isNotEmpty() }
+            ?: hs.firstOrNull()?.let { com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(it) }
     }
     Row(
         Modifier

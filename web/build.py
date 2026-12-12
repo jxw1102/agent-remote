@@ -36,7 +36,7 @@ def read(name: str) -> str:
 
 # Shared modules a page script may import. A page gets only the ones it
 # actually imports, so share.html does not carry the QR encoder.
-LIBS = ("md.js", "qr.js")
+LIBS = ("md.js", "qr.js", "session-images.js")
 
 
 def flatten_modules(libs: dict, page_js: str, page_name: str) -> str:

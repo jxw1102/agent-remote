@@ -169,6 +169,11 @@ DEFAULTS = {
     # Hard cap (seconds) on one agent turn; 0 disables. Protects against a
     # wedged CLI holding a job (and its queue) forever.
     "turn_timeout": 1800,
+    # Run the daemon at the highest CPU priority it can get (nice -20; needs
+    # launchd's plist or root), so it still answers on a busy machine. What
+    # it starts (tmux, agent TUIs, git) runs at nice `child_nice` instead.
+    "high_priority": True,
+    "child_nice": 0,
     # Cap on in-memory finished jobs kept for the client to fetch results.
     "max_finished_jobs": 50,
     # Where phone uploads land (POST /api/attachments). Empty -> home/uploads.
@@ -191,6 +196,8 @@ DEFAULTS = {
     "models": [],
     # Extra reasoning-effort levels for the app's effort picker (grok).
     "efforts": [],
+
+    "provider_instances": {},
 
     # ---- claude provider ------------------------------------------------
     "projects_dir": str(Path.home() / ".claude" / "projects"),

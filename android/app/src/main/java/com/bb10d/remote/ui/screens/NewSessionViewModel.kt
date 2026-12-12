@@ -108,6 +108,7 @@ class NewSessionViewModel(private val repo: AgentRepository) : ViewModel() {
         profile: Profile,
         cwd: String,
         prompt: String,
+        kind: String = "session",
         onStarted: (jobId: String, provider: String) -> Unit,
     ) {
         if (_starting.value) return
@@ -134,6 +135,7 @@ class NewSessionViewModel(private val repo: AgentRepository) : ViewModel() {
                     model = model,
                     effort = effort,
                     provider = harness,
+                    kind = kind,
                 )
             }
                 .onSuccess { jobId ->

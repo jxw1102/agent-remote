@@ -56,6 +56,11 @@ def main():
         return 0
 
     config = load_config()
+    # Before anything is spawned: the daemon ahead of a busy machine, its
+    # children (tmux, agent TUIs, git) back at normal priority.
+    from . import priority
+    priority.install(enabled=bool(config.high_priority),
+                     child_nice=config.child_nice)
     if args.provider:
         # CLI force: single-provider root mounts only.
         config._data["provider"] = args.provider

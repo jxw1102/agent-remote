@@ -237,7 +237,7 @@ def _task_items_from_todowrite(todos) -> list:
     return out
 
 
-def load_claude_tasks(session_id: str, session_file: Path = None) -> list:
+def load_claude_tasks(session_id: str, session_file: Path = None, tasks_root: Path = None) -> list:
     """Current todo/task list for a Claude Code session.
 
     Prefer on-disk TaskCreate storage (~/.claude/tasks/<session_id>/*.json).
@@ -247,7 +247,8 @@ def load_claude_tasks(session_id: str, session_file: Path = None) -> list:
     if not session_id or not _is_safe_id(session_id):
         return []
     items = []
-    tdir = _TASKS_ROOT / session_id
+    tdir = (tasks_root or (session_file.parent.parent.parent / "tasks"
+                          if session_file else _TASKS_ROOT)) / session_id
     if tdir.is_dir():
         for f in tdir.glob("*.json"):
             try:
@@ -348,7 +349,8 @@ def emit_claude_todos(job, session_id: str = "", *, tool_input=None) -> bool:
            or getattr(job, "new_session_id", None)
            or (job.runner_state or {}).get("session_id") or "")
     if not items and sid:
-        items = load_claude_tasks(str(sid))
+        items = load_claude_tasks(str(sid), tasks_root=Path(job.runner_state["tasks_root"])
+                                  if job.runner_state.get("tasks_root") else None)
     if not items:
         return False
     text, sig = format_todos_markdown(items)
@@ -2589,7 +2591,8 @@ class ClaudeRunner:
         # Remote MCP servers the TUI has logged into, re-served with explicit
         # Bearer headers — headless `claude -p` cannot use the stored OAuth
         # itself (plugins report needs-auth, connectors hang "pending").
-        mcp_servers = _mcp_oauth_servers()
+        mcp_servers = ({} if getattr(self.config, "provider_instance", "")
+                       else _mcp_oauth_servers())
         # Route permission prompts to the phone unless we're in auto/bypass
         # (which never prompts) or plan (which never acts).
         if mode not in ("bypassPermissions", "plan"):

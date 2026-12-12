@@ -13,8 +13,8 @@ android {
         applicationId = "com.bb10d.remote"
         minSdk = 26
         targetSdk = 36
-        versionCode = 36
-        versionName = "1.9.2"
+        versionCode = 43
+        versionName = "1.11.5"
         resourceConfigurations += listOf("en")
     }
 

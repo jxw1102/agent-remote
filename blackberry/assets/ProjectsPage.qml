@@ -13,6 +13,8 @@ Page {
     property variant nav
     property bool pickForNewSession: false
     property bool ready: false
+    property bool coordinatorCap: api ? api.capCoordinatorSessions : false
+    onCoordinatorCapChanged: if (ready) rebuild()
 
     property int projRev: projectsPage.api ? projectsPage.api.projectsRev : 0
     onProjRevChanged: {
@@ -64,6 +66,10 @@ Page {
                 session_count: 0, synthetic: true
             });
         } else {
+            if (a.capCoordinatorSessions) projectsModel.append({
+                id: "coordinator", name: qsTr("Coordinator — sessions on this machine"),
+                cwd: "", synthetic: true, coordinator: true, session_count: 0
+            });
             // Synthetic first row: start a session in a brand-new (or typed)
             // path. The New Session sheet's directory field is editable, so
             // this just opens it blank - the daemon treats an unknown path as
@@ -85,7 +91,7 @@ Page {
     }
 
     titleBar: TitleBar {
-        title: pickForNewSession ? qsTr("New session - pick a project")
+        title: pickForNewSession ? qsTr("New session")
                                  : qsTr("Projects")
         acceptAction: ActionItem {
             title: ""
@@ -302,6 +308,10 @@ Page {
                     if (! project)
                         return;
                     if (projectsPage.pickForNewSession) {
+                        if (project.coordinator) {
+                            api.requestNewSession("", qsTr("Coordinator"), "coordinator");
+                            return;
+                        }
                         if (project.newproj) {
                             // Open the sheet with a blank, editable path.
                             api.requestNewSession("", qsTr("New project"));

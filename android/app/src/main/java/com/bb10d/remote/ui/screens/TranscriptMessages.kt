@@ -72,9 +72,11 @@ internal fun MessageRow(
     onLongPress: () -> Unit,
     openSteps: Map<String, String> = emptyMap(),
     onToggleStep: (StepDto) -> Unit = {},
+    images: @Composable () -> Unit = {},
 ) {
     Column(Modifier.fillMaxWidth()) {
         MessageBody(item, accent, rich, onLongPress)
+        images()
         if (item.steps.isNotEmpty()) {
             StepsStrip(item.steps, accent, openSteps, onToggleStep)
         }

@@ -42,6 +42,7 @@ from pathlib import Path
 
 from ..config import CONFIG_DIR, ensure_tmux_server, tmux_socket
 from ..live_tui import TUI_COLS, TUI_ROWS, idle_eviction_victim
+from .. import priority as _priority
 from .. import session_prefs
 from ..render_blocks import markdown_to_blocks
 
@@ -431,7 +432,8 @@ class GrokInteractiveManager:
         try:
             r = self._tmux("new-session", "-d", "-s", tui.name,
                            "-x", str(TUI_COLS), "-y", str(TUI_ROWS),
-                           "-c", launch_cwd, shell_cmd)
+                           "-c", launch_cwd,
+                           _priority.agent_shell(shell_cmd))
         except OSError as e:
             return "tmux not available: %s" % e
         except subprocess.TimeoutExpired:

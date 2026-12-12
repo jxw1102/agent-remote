@@ -70,16 +70,27 @@ enum class Accent(
  */
 object DaemonVocabulary {
     private val palettes = mutableStateMapOf<Accent, PaletteDto>()
+    private val providerPalettes = mutableStateMapOf<String, PaletteDto>()
     private val focusLabels = mutableStateMapOf<String, String>()
     private val states = mutableStateMapOf<String, StateDto>()
 
     fun usePalettes(byProvider: Map<String, PaletteDto>) {
         byProvider.forEach { (provider, palette) ->
+            providerPalettes[provider] = palette
             val accent = Accent.forProvider(provider)
             if (accent == Accent.Neutral || palette.accent.isBlank()) return@forEach
             if (palettes[accent] != palette) palettes[accent] = palette
         }
     }
+
+    fun providerLabel(provider: String?): String =
+        providerPalettes[provider]?.label?.takeIf { it.isNotBlank() }
+            ?: provider?.takeIf { Accent.forProvider(it) == Accent.Neutral && it.isNotBlank() }
+            ?: Accent.forProvider(provider).label
+
+    fun providerTint(provider: String?): Color =
+        providerPalettes[provider]?.accent?.let { parseHex(it) }
+            ?: Accent.forProvider(provider).tint
 
     fun useFocusLabels(labels: Map<String, String>) {
         labels.forEach { (state, label) ->

@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<qnx xmlns="http://www.qnx.com/schemas/application/1.0">
+    <!-- NEW app id: Agent Remote installs ALONGSIDE ClaudeRemote/GrokRemote
+         (different sandboxes), so trying it costs nothing and profiles are
+         entered fresh - BB10 QSettings cannot cross app sandboxes. -->
+    <id>com.bb10d.cyberberry</id>
+    <author>xiaowen.ji</author>
+    <name>Workshop</name>
+    <description>Sign in, work with the CyberBerry agent, and install a build on this device.</description>
+    <versionNumber>1.1.0</versionNumber>
+    <buildId>59</buildId>
+    <platformVersion>10.3.1.0</platformVersion>
+
+    <icon>
+        <image>icon.png</image>
+    </icon>
+    <!-- Mark on the icon colour. One image per screen size;
+         the navigator cannot follow dark mode. -->
+    <splashScreens>
+        <image>splash-768x1280.png</image>
+        <image>splash-720x1280.png</image>
+        <image>splash-720x720.png</image>
+        <image>splash-1440x1440.png</image>
+    </splashScreens>
+
+    <initialWindow>
+        <systemChrome>none</systemChrome>
+        <transparent>false</transparent>
+        <autoOrients>true</autoOrients>
+        <aspectRatio>portrait</aspectRatio>
+    </initialWindow>
+
+    <permission system="true">run_native</permission>
+    <permission>access_internet</permission>
+    <permission>access_network_shared</permission>
+    <!-- FilePicker (attachments) reads from the shared documents/photos -->
+    <permission>access_shared</permission>
+    <!-- Reading a daemon's pairing QR off the web client's screen. -->
+    <permission>use_camera</permission>
+    <!-- Chime flashes the notification LED on status / done / error -->
+    <permission>access_led_control</permission>
+
+    <!-- Qt4/Cascades libs are not on the default linker path — without this
+         the app is killed by the dynamic linker before main() runs. -->
+    <env var="LD_LIBRARY_PATH" value="app/native/lib:/usr/lib/qt4/lib"/>
+    <!-- Cascades-style default blue at theme creation (= BRAND_ACCENT_COLOR).
+         ApiClient::applyProviderTheme recolors primary/primaryBase to the
+         active session's provider accent at runtime (claude orange / grok
+         cyan / codex green). -->
+    <env var="CASCADES_THEME" value="dark?primaryColor=0x00A8DF"/>
+
+    <!-- Voice-command deep link (bb10-assistant/DEEPLINKS.md):
+         workshop://session?name=<session> opens that session (loose match)
+         or the sessions list. A link never sends input to a session. -->
+    <invoke-target id="com.bb10d.cyberberry.link">
+        <invoke-target-type>application</invoke-target-type>
+        <filter>
+            <action>bb.action.OPEN</action>
+            <mime-type>*</mime-type>
+            <property var="uris" value="workshop://"/>
+        </filter>
+    </invoke-target>
+
+    <asset path="CyberBerry" entry="true" type="Qnx/Elf">app</asset>
+    <asset path="assets">assets</asset>
+    <asset path="splash-768x1280.png">splash-768x1280.png</asset>
+    <asset path="splash-720x1280.png">splash-720x1280.png</asset>
+    <asset path="splash-720x720.png">splash-720x720.png</asset>
+    <asset path="splash-1440x1440.png">splash-1440x1440.png</asset>
+
+    <action system="true">run_native</action>
+</qnx>

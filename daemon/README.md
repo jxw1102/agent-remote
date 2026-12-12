@@ -19,6 +19,57 @@ Bump `agentremoted/__init__.py` → `__version__` **once per shippable change**
 intermediate edit in a single feature. `/api/ping` reports the version so you
 can see whether a host picked up a deploy.
 
+**2.31.0** Named Claude Code wrapper instances. One daemon can offer Claude,
+GLM and other wrappers side by side, with separate session trees, terminal
+registries, job persistence and model catalogues. `/api/ping` advertises each
+instance's `harness`, `label` and inherited palette. Existing provider IDs
+and API requests remain compatible. BlackBerry session rows show the configured
+harness name on their third line, alongside host and status. Wrapper instances are owner-only;
+wrapper authentication and vendor usage are not inferred from Claude login.
+
+**2.30.6** Copilot path and URL permission dialogs reach the existing client
+question channel, with the original choices and command context. Answers
+are applied only while the same dialog is still open. Web, Android and
+BlackBerry use their existing answer UI. ESP32 retains its existing attention
+indicator; on-device question answering remains deferred.
+
+**2.30.5** Copilot interactive sessions start correctly again. The launcher
+accepts the reasoning-effort argument passed by the shared session manager
+and forwards it to the CLI instead of treating it as a startup timeout.
+The shared daemon fix applies to web, Android, BlackBerry and ESP32 clients;
+the HTTP API is unchanged.
+
+**2.30.1** Codex images emitted as tool output now appear inline even when
+an assistant's reply contains no Markdown image link. The owner transcript
+scan preserves image-only tool results as attachment rows, archives their
+raster bytes, and returns authenticated image IDs to existing clients. The
+ordinary scan used by public shares still excludes image sources. Raw base64
+is omitted from message JSON and from process-step previews. Existing text
+message IDs remain stable, including across fork boundaries.
+
+**2.30.0** Coordinator sessions and inline image presentation. New sessions
+accept `kind: "coordinator"` alongside `provider`, `model` and `effort`. These
+are real model conversations; a first-turn role gives the agent local JSON
+tools (`coordinator_cli.py`) for session discovery, transcript reads, queued
+cross-provider dispatch and result collection. Tokens stay in the local token
+file. Coordinator kind, key and model pins persist in `session-prefs.json`,
+follow job placeholders and provider reminted IDs, and are reported on session
+rows and message responses. Role setup is hidden from the client transcript.
+A coordinator can start without a project folder. Recursion into coordinator
+workers is refused. GET `/api/coordinator?coordinator=<key>` returns only the
+assignments for that coordinator. `/api/ping` advertises `coordinator_sessions`
+at the top level and in caps; it is false for guests.
+
+Images are shown inline, with no gallery button in the main client UI. The
+daemon adds retained raster metadata to assistant messages and serves private
+immutable bytes through the session image API. Explicit publication snapshots
+an image immediately. Linked files are captured on first discovery and stored
+under `~/.agentremoted/images/`. They are excluded from public session shares.
+The original owner-only `/coordinator` board and authenticated dispatch API
+remain available for compatibility; BlackBerry now uses native coordinator
+pages instead. iOS/ESP32 presentation and separate Web/Android assignment
+panels are deferred. No extra Python dependencies are required.
+
 **2.27.0** The model belongs to the **session**, not to the client. Clients
 kept one model per daemon and applied it to whichever session was open, so
 the picker showed a model the open session was not running on and changing
@@ -935,6 +986,12 @@ GET  /api/sessions/search?q=<text>&project=&limit=
 GET  /api/sessions/<id>
 GET  /api/sessions/<id>/messages?offset=&limit=[&detail=steps]
 GET  /api/sessions/<id>/steps/<ref>             full text behind a truncated step
+GET  /api/coordinator                           machine coordinator request history
+POST /api/coordinator {request_id, prompt, targets:[{provider,session_id}]}
+POST /api/coordinator/<id>/cancel                cancel undispatched tasks
+GET  /api/sessions/<id>/images                   retained session image metadata
+POST /api/sessions/<id>/images {path, caption?}   publish an image from the host
+GET  /api/sessions/<id>/images/<image_id>         retained raster bytes (authenticated)
 GET  /api/sessions/<id>/file?path=<abs>         a host file the session linked (2.20+)
 GET  /api/sessions/<id>/changes                 working-tree changes of the session folder (2.24+)
 POST /api/sessions/new {cwd?, prompt, provider?, permission_mode?, …}
@@ -1105,6 +1162,78 @@ python3 tests/cursor_test.py
 python3 tests/copilot_test.py
 python3 tests/codebuddy_test.py
 python3 tests/render_test.py
+python3 tests/codex_images_test.py    # embedded tool images, retention, privacy
+python3 tests/session_features_test.py # images + cross-provider coordinator
 python3 tests/focus_test.py        # focus state machine (unit)
 python3 tests/focus_api_test.py    # focus over HTTP, incl. enrolment rules
 ```
+
+
+## Named Claude Code wrappers
+
+Keep the normal `claude` provider and register additional executable wrappers
+in `~/.agentremoted/config.json`:
+
+```json
+{
+  "providers": ["claude", "glm"],
+  "provider_instances": {
+    "glm": {
+      "harness": "claude",
+      "label": "GLM",
+      "binary": "/Users/you/.local/bin/claude-glm",
+      "config_dir": "/Users/you/.claude-glm",
+      "models": ["glm-5.3", "glm-5.3-flash"]
+    }
+  }
+}
+```
+
+Merge this with your existing configuration; retain other providers. Instance
+IDs must start with a lowercase letter, contain only lowercase letters,
+digits, underscores or hyphens, and be at most 32 characters. Built-in IDs
+and API route names are reserved. Each instance needs a distinct config
+directory, separate from the ordinary Claude projects directory.
+
+A wrapper is an executable script, not a shell alias. Forward every argument
+and replace the shell process so stop signals reach Claude Code:
+
+```sh
+#!/bin/sh
+export CLAUDE_CONFIG_DIR="$HOME/.claude-glm"
+export ANTHROPIC_BASE_URL=https://open.bigmodel.cn/api/anthropic
+# Load ANTHROPIC_AUTH_TOKEN from your private credential file or keychain.
+exec /absolute/path/to/claude "$@"
+```
+
+The wrapper's config directory must match `config_dir`. Keep provider keys
+outside the repository and restrict credential-file permissions to the owner.
+The optional instance `env` object supplies environment variables to both
+headless and interactive runs. The daemon sets `CLAUDE_CONFIG_DIR` and clears
+inherited Anthropic credentials and endpoint variables before applying that
+instance's environment and launching its wrapper. Wrapper-set variables take
+precedence. Default Claude configuration and sessions remain separate.
+
+Restart the daemon, then refresh the client profile. Select **GLM** in the
+new-session picker. Session rows and jobs keep provider `glm`; continue,
+queue, stop, permission answers and Live TUI use that instance. Add more
+entries for additional wrappers. The model picker uses only the instance's
+explicit `models`, plus `default` (the wrapper's default model).
+
+Web, Android and BlackBerry use the daemon's names and capabilities. The
+pager displays wrapper labels and colours and can continue existing wrapper
+sessions; its existing firmware has no new-session picker, so creating new
+wrapper sessions on-device remains deferred. Guest accounts cannot use these
+owner-configured executables. Usage remains vendor-managed, and auth health
+reports `unknown` until verified by using the wrapper rather than inspecting
+the ordinary Claude subscription.
+
+
+Public-repository client compatibility: the retained iOS and Pebble clients
+consume arbitrary provider IDs and per-provider capabilities from ping, so
+wrapper session creation and continuation use the same API. Their custom
+wrapper display labels/colours and newer inline-image/coordinator presentation
+are deferred while those clients retain their existing renderers. iOS may
+show the generic Agent label; use the web, Android or BlackBerry picker when
+several wrapper labels would be indistinguishable. Pebble retains its current
+16-character provider-ID limit, so use shorter instance IDs on that client.

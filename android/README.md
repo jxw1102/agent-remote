@@ -98,3 +98,7 @@ Two decisions worth knowing:
 
 `agentremoted` multi (Claude / Grok / Codex as available) — macOS launchd and
 Linux systemd, simultaneously, on Android 13 and Android 16.
+
+Android 1.11.3 sends up to four 512 KB attachment chunks concurrently and shows acknowledged upload progress when the daemon advertises chunked uploads, and retries interrupted/empty transfers, HTTP 408/429, and server failures with backoff. Invalid files, authentication failures, and size rejections are not retried. This fixes Android transport recovery without changing the shared upload API used by Web and BlackBerry; the ESP32 attachment UI remains unchanged.
+
+Android 1.11.4 compresses attachment requests when the daemon advertises `attachment_compression`. TAR/log uploads can shrink substantially; already compressed files are sent unchanged. The original filename and file bytes are preserved on the host.

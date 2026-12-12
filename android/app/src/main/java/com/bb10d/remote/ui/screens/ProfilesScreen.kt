@@ -170,14 +170,14 @@ private fun ProfileRow(
                 text = buildString {
                     if (harnesses.size > 1) {
                         append(harnesses.joinToString(" · ") {
-                            Accent.forProvider(it).label
+                            com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(it)
                         })
                         append(" · ")
                     } else if (harnesses.size == 1) {
-                        append(Accent.forProvider(harnesses[0]).label)
+                        append(com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(harnesses[0]))
                         append(" · ")
                     } else if (profile.provider.isNotEmpty()) {
-                        append(Accent.forProvider(profile.provider).label)
+                        append(com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(profile.provider))
                         append(" · ")
                     }
                     append(profile.hostLabel)
@@ -191,7 +191,7 @@ private fun ProfileRow(
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (harnesses.size > 1) {
                     harnesses.forEach { h ->
-                        ProviderChip(h, Accent.forProvider(h).label, compact = true)
+                        ProviderChip(h, com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(h), compact = true)
                     }
                 } else if (profile.provider.isNotEmpty()) {
                     ProviderChip(profile.provider, profile.provider, compact = true)
@@ -434,8 +434,8 @@ fun ProfileEditorScreen(
                     Spacer(Modifier.width(8.dp))
                     Column {
                         val harnessLabel = result.caps.harnesses()
-                            .joinToString(" · ") { Accent.forProvider(it).label }
-                            .ifBlank { Accent.forProvider(result.caps.provider).label }
+                            .joinToString(" · ") { com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(it) }
+                            .ifBlank { com.bb10d.remote.ui.theme.DaemonVocabulary.providerLabel(result.caps.provider) }
                         Text(
                             text = "$harnessLabel on " +
                                 result.caps.host.ifBlank { "the daemon" },

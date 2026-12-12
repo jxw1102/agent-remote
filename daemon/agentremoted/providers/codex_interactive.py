@@ -36,6 +36,7 @@ import uuid
 from pathlib import Path
 
 from ..config import CONFIG_DIR, ensure_tmux_server, tmux_socket
+from .. import priority as _priority
 from .. import goalwatch
 from ..live_tui import TUI_COLS, TUI_ROWS, idle_eviction_victim
 from .. import session_prefs
@@ -159,8 +160,51 @@ def _tail_mid_turn(path: str, size: int) -> bool:
     return False
 
 
+def _last_turn_end(path: str, size: int) -> dict:
+    """The newest task_complete in the rollout: {"turn_id", "error"}, or {}.
+
+    Only the tail is read (the same bound as _tail_mid_turn). A turn that
+    is still open has no task_complete after its task_started, so this
+    reports the turn before it; callers check busy first.
+    """
+    pos = int(size)
+    tail = b""
+    try:
+        with open(path, "rb") as fh:
+            while pos > 0 and (size - pos) <= _BUSY_SCAN_MAX:
+                step = min(_BUSY_CHUNK, pos)
+                pos -= step
+                fh.seek(pos)
+                tail = fh.read(step) + tail
+                block = tail if pos == 0 else tail[tail.find(b"\n") + 1:]
+                at = block.rfind(b'"task_complete"')
+                if at < 0:
+                    continue
+                start = block.rfind(b"\n", 0, at) + 1
+                end = block.find(b"\n", at)
+                line = block[start:end if end >= 0 else len(block)]
+                try:
+                    payload = json.loads(line.decode("utf-8", "replace")
+                                         ).get("payload") or {}
+                except ValueError:
+                    return {}
+                err = payload.get("error")
+                if isinstance(err, dict):
+                    err = err.get("message") or json.dumps(err)
+                return {"turn_id": str(payload.get("turn_id") or ""),
+                        "error": str(err or "")}
+    except OSError:
+        return {}
+    return {}
+
+
 class CodexInteractiveManager:
     """Owns tmux Codex TUIs and runs interactive jobs against them."""
+
+    # Goals are Codex's. The Copilot and Cursor managers reuse this class,
+    # and their stores hold no Codex goals: a watcher of theirs saw "no
+    # goal" for every watched Codex thread and switched the watch off.
+    goal_watcher = True
 
     def __init__(self, config, runner):
         self.config = config
@@ -334,7 +378,8 @@ class CodexInteractiveManager:
         try:
             r = self._tmux("new-session", "-d", "-s", tui.name,
                            "-x", str(TUI_COLS), "-y", str(TUI_ROWS),
-                           "-c", launch_cwd, shell_cmd)
+                           "-c", launch_cwd,
+                           _priority.agent_shell(shell_cmd))
         except OSError as e:
             return "tmux not available: %s" % e
         except subprocess.TimeoutExpired:
@@ -805,6 +850,8 @@ class CodexInteractiveManager:
 
     def _start_goal_watch(self) -> None:
         """One watcher thread per manager, started with the daemon."""
+        if not self.goal_watcher:
+            return
         with self._lock:
             if self._goal_thread is not None:
                 return
@@ -855,18 +902,27 @@ class CodexInteractiveManager:
         while, and no job of ours running. The cure is the same line a human
         would type.
         """
+        if not self.goal_watcher:
+            return []
         watch = goalwatch.shared()
         sessions = watch.watching()
         if not sessions:
             return []
-        goals = {}
         runner = self.runner
         store = getattr(runner, "store", None) if runner else None
-        if store is not None:
-            try:
-                goals = store.goals() or {}
-            except Exception:  # noqa: BLE001
-                goals = {}
+        if store is None:
+            return []
+        try:
+            goals = store.goals(strict=True)
+        except Exception:  # noqa: BLE001
+            goals = None
+        if goals is None:
+            # Codex's goals database could not be read (locked by codex
+            # mid-write, a busy disk). That says nothing about the goals:
+            # try again next tick rather than dropping every watch.
+            log.warning("goal watch: codex goals database unreadable; "
+                        "skipping this tick")
+            return []
         now = time.time()
         acted = []
         for sid in sessions:
@@ -874,25 +930,40 @@ class CodexInteractiveManager:
             if not goal:
                 watch.give_up(sid, "codex has no goal on this thread any more")
                 continue
-            if str(goal.get("status") or "") != "active":
-                watch.give_up(sid, "the goal is %s" % (goal.get("status") or "gone"))
+            status = str(goal.get("status") or "")
+            if status not in ("active", "blocked"):
+                watch.give_up(sid, "the goal is %s" % (status or "gone"))
                 continue
             row = watch.get(sid)
             if int(row.get("stale_resumes") or 0) >= goalwatch.DEFAULT_MAX_STALE_RESUMES:
                 watch.give_up(sid, "%d resumes in a row moved nothing"
                               % goalwatch.DEFAULT_MAX_STALE_RESUMES)
                 continue
-            if now - float(row.get("last_resume_at") or 0) < goalwatch.DEFAULT_COOLDOWN_S:
+            # The follow-up /goal resume after answering a flag waits for
+            # the answer's turn to end, not for the cooldown.
+            if (not row.get("flag_pending_resume")
+                    and now - float(row.get("last_resume_at") or 0)
+                    < goalwatch.DEFAULT_COOLDOWN_S):
                 continue
             state = self.goal_state(sid)
             if not state["tui"] or state["busy"] or state["job"]:
-                continue
-            if state["idle_s"] < goalwatch.DEFAULT_IDLE_S:
                 continue
             with self._lock:
                 tui = next((t for t in self._tuis.values()
                             if (t.session_id or "") == sid), None)
             if tui is None:
+                continue
+            flagged = self._answer_flagged(sid, tui, row, state)
+            if flagged:
+                if flagged == "sent":
+                    acted.append(sid)
+                continue
+            if status != "active":
+                # Blocked for some other reason than a refusal: Codex
+                # stopped on purpose and needs the person, not a resume.
+                watch.give_up(sid, "the goal is blocked")
+                continue
+            if state["idle_s"] < goalwatch.DEFAULT_IDLE_S:
                 continue
             # Straight to _send_prompt, not type_text: typed_ahead is job
             # bookkeeping and no job is running - leaving it set would make
@@ -907,6 +978,73 @@ class CodexInteractiveManager:
                      goalwatch.RESUME_COMMAND, sid[:12], int(state["idle_s"]))
             acted.append(sid)
         return acted
+
+    def _answer_flagged(self, sid: str, tui, row: dict, state: dict) -> bool:
+        """A turn Codex flagged as a cybersecurity risk: ask what was wrong.
+
+        "sent" when the question was typed, "held" when the tick is spoken
+        for anyway (waiting, already answered, given up) so the plain
+        /goal resume does not run on top of it, "" when no flag applies.
+        """
+        path = tui.rollout_path or self._rollout_for(sid)
+        if not path:
+            return ""
+        try:
+            size = os.stat(path).st_size
+        except OSError:
+            return ""
+        end = _last_turn_end(path, size)
+        turn = end.get("turn_id", "")
+        if not goalwatch.is_flagged(end.get("error", "")):
+            return self._after_flag_answer(sid, tui, row, state, turn)
+        if turn and turn == row.get("last_flag_turn"):
+            # Already answered and no new turn has finished since: our
+            # reply has not run yet, or ran into the same wall. Wait.
+            return "held"
+        if int(row.get("flag_replies") or 0) >= goalwatch.MAX_FLAGGED_REPLIES:
+            goalwatch.shared().give_up(
+                sid, "Codex flagged %d turns in a row as a cybersecurity risk"
+                % (int(row.get("flag_replies") or 0) + 1))
+            return "held"
+        if state["idle_s"] < goalwatch.FLAGGED_IDLE_S:
+            return "held"
+        err = self._send_prompt(tui, goalwatch.FLAGGED_REPLY)
+        if err:
+            log.warning("goal watch: could not answer the flag on %s: %s",
+                        sid[:12], err)
+            return "held"
+        goalwatch.shared().note_flag_reply(sid, turn)
+        self._busy_cache.pop(tui.name, None)
+        log.info("goal watch: turn %s on %s was flagged as a cybersecurity "
+                 "risk; typed %r", turn[:12], sid[:12], goalwatch.FLAGGED_REPLY)
+        return "sent"
+
+    def _after_flag_answer(self, sid: str, tui, row: dict, state: dict,
+                           turn: str) -> str:
+        """The newest turn ended normally. If it is Codex's answer to our
+        question about a flagged turn, type /goal resume so the goal picks
+        up where the refusal stopped it. Same "sent"/"held"/"" contract."""
+        watch = goalwatch.shared()
+        if row.get("flag_pending_resume"):
+            if not turn or turn == row.get("last_flag_turn"):
+                return "held"       # the answer has not finished yet
+            if state["idle_s"] < goalwatch.FLAGGED_IDLE_S:
+                return "held"
+            err = self._send_prompt(tui, goalwatch.RESUME_COMMAND)
+            if err:
+                log.warning("goal watch: could not resume %s after the "
+                            "flag: %s", sid[:12], err)
+                return "held"
+            watch.note_flag_resume(sid, turn)
+            self._busy_cache.pop(tui.name, None)
+            log.info("goal watch: Codex answered about the flag on %s; "
+                     "typed %s", sid[:12], goalwatch.RESUME_COMMAND)
+            return "sent"
+        after = row.get("flag_resumed_after") or ""
+        if after and turn and turn != after:
+            # A turn after that resume ended without a flag.
+            watch.note_flag_cleared(sid)
+        return ""
 
     # -- busy TUIs with no job of ours ------------------------------------
 

@@ -1,0 +1,9 @@
+Workshop-only public trust anchor: ISRG Root X1 (self-signed)
+Official source: https://letsencrypt.org/certs/isrgrootx1.pem
+Official chain reference: https://letsencrypt.org/certificates/
+Retrieved: 2026-11-17
+DER SHA256: 96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6
+The controller chain observed17November2026 is leaf→YR1→Root YR→ISRG Root X1.
+Only this root is added; platform trust remains, generic AgentRemote unchanged.
+No server leaf/intermediate is promoted to a trust anchor; chain/time/name
+verification remains mandatory. Physical QNX trust is not yet verified.

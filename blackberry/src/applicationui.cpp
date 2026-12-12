@@ -146,6 +146,9 @@ ApplicationUI::ApplicationUI()
     m_linkExpiry->setInterval(15000);
     connect(m_linkExpiry, SIGNAL(timeout()), this, SLOT(clearPendingSession()));
 
+    connect(Application::instance(), SIGNAL(aboutToQuit()),
+            m_api->workshop(), SLOT(reset()));
+
     // Refresh the sessions list whenever the app returns to the foreground
     // - the daemon keeps working while the app is thumbnailed.
     connect(Application::instance(), SIGNAL(fullscreen()),
@@ -166,7 +169,8 @@ ApplicationUI::ApplicationUI()
             qml = 0;
         }
         qml = QmlDocument::create(qmlres::urlForPass(
-            QLatin1String("asset:///main.qml"), pass));
+            m_api->workshopApp() ? QLatin1String("asset:///WorkshopMain.qml")
+                                 : QLatin1String("asset:///main.qml"), pass));
         if (!qml)
             continue;
         if (pass == 0 && qml->hasErrors())

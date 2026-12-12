@@ -40,6 +40,9 @@ provider-specific must stay behind these two objects.
 """
 
 from collections import OrderedDict
+import os
+import re
+from pathlib import Path
 
 
 class RunnerError(Exception):
@@ -68,7 +71,54 @@ def build_one(config, name: str):
     """
     name = str(name or "claude").lower()
     store = runner = None
-    if name == "claude":
+    instances = getattr(config, "provider_instances", {}) or {}
+    if not isinstance(instances, dict):
+        raise ValueError("provider_instances must be an object")
+    if name in instances:
+        from ..config import Config
+        from .claude import ClaudeStore
+        from .claude_instance import ClaudeInstanceRunner
+        reserved = {"claude", "grok", "codex", "deepseek", "dsh", "cursor", "copilot",
+                    "codebuddy", "api", "sse", "share", "health", "internal", "ws",
+                    "cursor-agent", "cursoragent", "github-copilot", "gh-copilot", "cbc", "codebuddy-code"}
+        if name in reserved or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
+            raise ValueError("invalid or reserved provider instance id: %s" % name)
+        spec = instances[name]
+        if not isinstance(spec, dict) or spec.get("harness") != "claude":
+            raise ValueError("provider instance %s requires harness 'claude'" % name)
+        if not spec.get("binary") or not spec.get("config_dir"):
+            raise ValueError("provider instance %s requires binary and config_dir" % name)
+        home = Path(spec["config_dir"]).expanduser().resolve()
+        roots = {config.projects_path.resolve(), (Path.home() / ".claude" / "projects").resolve()}
+        for other, value in instances.items():
+            if other != name and isinstance(value, dict) and value.get("config_dir"):
+                roots.add((Path(value["config_dir"]).expanduser().resolve() / "projects"))
+        if home / "projects" in roots:
+            raise ValueError("provider instances must use distinct config directories")
+        env = spec.get("env", {})
+        if not isinstance(env, dict) or any(not isinstance(k, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)
+                                             for k in env):
+            raise ValueError("provider instance env must contain valid environment names")
+        for field in ("models", "slash_commands"):
+            if not isinstance(spec.get(field, []), list) or any(
+                    not isinstance(v, str) for v in spec.get(field, [])):
+                raise ValueError("instance %s must be a list of strings" % field)
+        data = dict(config._data)
+        data.update(claude_bin=os.path.expanduser(spec["binary"]),
+                    projects_dir=str(home / "projects"),
+                    models=spec.get("models", []), slash_commands=spec.get("slash_commands", []),
+                    claude_env={**{k: "" for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+                                "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_MODEL",
+                                "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                                "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_CUSTOM_HEADERS",
+                                "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+                                *[k for k in os.environ if k.startswith("ANTHROPIC_")])},
+                                **{k: str(v) for k, v in env.items()}, "CLAUDE_CONFIG_DIR": str(home)},
+                    provider_instance=name)
+        scoped = Config(data)
+        store = ClaudeStore(scoped.projects_path, scoped)
+        runner = ClaudeInstanceRunner(scoped, name, str(spec.get("label") or name))
+    elif name == "claude":
         from .claude import ClaudeRunner, ClaudeStore
         store, runner = ClaudeStore(config.projects_path, config), ClaudeRunner(config)
     elif name == "grok":
@@ -114,7 +164,7 @@ def build_all(config, job_manager_cls):
     bundles = OrderedDict()
     for name in config.provider_names():
         store, runner = build_one(config, name)
-        jobs = job_manager_cls(config, runner)
+        jobs = job_manager_cls(getattr(runner, "config", config), runner)
         # The runner's interactive manager creates "watch" jobs for panels in
         # panes it only adopted, so it needs the job manager.
         try:
@@ -125,3 +175,13 @@ def build_all(config, job_manager_cls):
     if not bundles:
         raise ValueError("no providers configured")
     return bundles
+
+
+def metadata(runner):
+    """Public instance metadata, with the harness palette as its fallback."""
+    from ..palette import palette_for
+    harness = getattr(runner, "harness", runner.name)
+    label = getattr(runner, "label", "") or palette_for(harness).get("label", runner.name)
+    palette = palette_for(harness)
+    palette["label"] = label
+    return {"harness": harness, "label": label, "palette": palette}

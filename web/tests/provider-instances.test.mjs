@@ -1,0 +1,17 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+const source = await readFile(new URL('../src/app.js', import.meta.url), 'utf8');
+const start = source.indexOf('function applyRemotePalettes(ping)');
+const end = source.indexOf('\n/**', start);
+const context = { PROVIDERS: { claude: { label: 'Claude', accent: '#abc' } } };
+vm.createContext(context);
+vm.runInContext(source.slice(start, end), context);
+assert.equal(context.applyRemotePalettes({ palettes: { glm: { label: 'GLM', accent: '#abc' } } }), true);
+assert.equal(context.PROVIDERS.glm.label, 'GLM');
+assert.equal(context.PROVIDERS.claude.label, 'Claude');
+assert.equal(context.applyRemotePalettes({ palettes: { glm: { label: 'GLM Coding', accent: '#abc' } } }), true);
+assert.equal(context.PROVIDERS.glm.label, 'GLM Coding');
+assert.equal(context.applyRemotePalettes({ provider: 'kimi', palette: { label: 'Kimi', accent: '#123' } }), true);
+assert.equal(context.PROVIDERS.kimi.label, 'Kimi');
+console.log('PASS wrapper palettes preserve identity, single-instance ping and label updates');

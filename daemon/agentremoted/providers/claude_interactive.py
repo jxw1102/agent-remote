@@ -69,6 +69,7 @@ import uuid
 
 from ..config import CONFIG_DIR, ensure_tmux_server, tmux_socket
 from ..live_tui import TUI_COLS, TUI_ROWS, idle_eviction_victim
+from .. import priority as _priority
 from .. import session_prefs
 from .. import projects as _projects
 
@@ -119,6 +120,19 @@ _STOP_SETTLE_S = 2.0      # let the ended turn's spinner clear first
 _STOP_CONFIRM_S = 8.0     # window for a queued message to take the pane
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+# The live turn spinner: "✽ Herding… (3m 3s · ↓ 956 tokens)". Its glyph
+# cycles through these, the verb ends in "…" and the elapsed time follows in
+# parentheses. A finished turn rewrites it to "✻ Baked for 6m 33s" (no "…",
+# no parenthesis), so this matches only while a turn is in flight. Newer
+# Claude Code no longer prints "esc to interrupt" on this line, and during a
+# long foreground Bash run the input box can be off the bottom of the pane,
+# so without this a 3-minute command looked like a crashed TUI and the
+# watchdog killed it (2026-11-25, session 2e1a64c7).
+_SPINNER_RE = re.compile(
+    r"^\s*[·✢✳✶✻✽*]\s+\S[^\n]*…\s*\((?:\d+h\s*)?(?:\d+m\s*)?\d+s\b", re.M)
+# A foreground tool still running: Bash offers to move it to the background.
+_RUNNING_TOOL_MARKER = "to run in background"
 
 # The rules that draw the input box. _pane_bottom anchors on them to tell the
 # live bottom of the pane from the scrollback above it.
@@ -693,6 +707,10 @@ class InteractiveManager:
         t = self._pane_bottom(name)
         if "esc to interrupt" in t:
             return True
+        # The turn spinner, or a foreground tool that can still be sent to
+        # the background: a turn in flight, whatever the chrome shows.
+        if _SPINNER_RE.search(t) or _RUNNING_TOOL_MARKER in t:
+            return True
         # Live multi-agent wait chrome (current turn), not old scrollback.
         if "waiting for" in t and "background agent" in t:
             return True
@@ -958,7 +976,8 @@ class InteractiveManager:
         try:
             r = self._tmux("new-session", "-d", "-s", tui.name,
                            "-x", str(TUI_COLS), "-y", str(TUI_ROWS),
-                           "-c", launch_cwd, shell_cmd)
+                           "-c", launch_cwd,
+                           _priority.agent_shell(shell_cmd))
         except OSError as e:
             return "tmux not available: %s" % e
         except subprocess.TimeoutExpired:

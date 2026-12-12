@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .. import priority as _priority
 from .. import procutil
 from ..config import CONFIG_DIR
 from .dsh_rpc import DEFAULT_URL, DshClient, DshError
@@ -338,6 +339,7 @@ class DshHost:
             env=env,
             start_new_session=True,
             cwd=str(Path.home()),
+            preexec_fn=_priority.as_agent,
         )
 
     def _kill_owned(self) -> None:

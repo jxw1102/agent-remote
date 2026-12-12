@@ -19,6 +19,8 @@ import time
 import uuid
 from pathlib import Path
 
+from .. import priority as _priority
+
 from ..config import CONFIG_DIR, ensure_tmux_server
 from ..live_tui import TUI_COLS, TUI_ROWS
 from ..render_blocks import markdown_to_blocks
@@ -85,6 +87,8 @@ def _pane_ready(text: str) -> bool:
 
 class CursorInteractiveManager(CodexInteractiveManager):
     """Own detached tmux panes for Cursor sessions."""
+
+    goal_watcher = False  # goals are Codex's alone
 
     def _save_state(self):
         rows = [{
@@ -255,7 +259,8 @@ class CursorInteractiveManager(CodexInteractiveManager):
             result = self._tmux(
                 "new-session", "-d", "-s", tui.name,
                 "-x", str(TUI_COLS), "-y", str(TUI_ROWS),
-                "-c", launch_cwd, shell_cmd)
+                "-c", launch_cwd,
+                           _priority.agent_shell(shell_cmd))
         except OSError as e:
             return "tmux not available: %s" % e
         except subprocess.TimeoutExpired:

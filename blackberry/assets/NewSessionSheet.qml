@@ -13,15 +13,16 @@ Sheet {
     // (same ready-flag pattern SessionSheet uses).
     property bool ready: false
 
-    signal startRequested(string cwd, string prompt, string provider)
+    signal startRequested(string cwd, string prompt, string provider, string kind)
 
     peekEnabled: false
 
     // Set cwd/projectName first, then call show(). The picked project's
     // path prefills the editable working-directory field.
-    function show() {
+    function show(kind) {
         ready = false;
         promptArea.text = "";
+        kindDrop.selectedIndex = kind == "coordinator" ? 1 : 0;
         cwdField.text = newSessionSheet.cwd;
         // Default harness: first from multi list, else profile provider.
         var hs = harnesses();
@@ -41,7 +42,9 @@ Sheet {
             var name = "" + list[i];
             var opt = Qt.createQmlObject(
                 "import bb.cascades 1.4; Option {}", dd);
-            opt.text = (name == "default") ? qsTr("Default") : name;
+            opt.text = newSessionSheet.api && newSessionSheet.api.workshopApp
+                    ? (name.indexOf("pro") >= 0 ? "pro" : "flash")
+                    : ((name == "default") ? qsTr("Default") : name);
             opt.value = name;
             dd.add(opt);
             if (name == current)
@@ -81,6 +84,7 @@ Sheet {
     }
 
     function needsCwd() {
+        if (kindDrop.selectedValue == "coordinator") return false;
         var a = newSessionSheet.api;
         if (! a)
             return true;
@@ -108,6 +112,7 @@ Sheet {
             else if (h == "codebuddy" || h == "cbc") label = "CodeBuddy";
             else if (label.length > 0)
                 label = label.charAt(0).toUpperCase() + label.substring(1);
+            if (a) label = a.providerLabel(h);
             harnessModel.append({
                 id: h,
                 name: label,
@@ -142,7 +147,7 @@ Sheet {
                         return;
                     newSessionSheet.close();
                     newSessionSheet.startRequested(
-                        dir, prompt, newSessionSheet.harness);
+                        dir, prompt, newSessionSheet.harness, "" + kindDrop.selectedValue);
                 }
             }
         }
@@ -162,6 +167,21 @@ Sheet {
                     text: newSessionSheet.projectName
                     textStyle.fontSize: FontSize.Large
                 }
+
+            DropDown {
+                id: kindDrop
+                title: qsTr("Session type")
+                visible: newSessionSheet.api ? newSessionSheet.api.capCoordinatorSessions : false
+                Option { text: qsTr("Normal session"); value: "session"; selected: true }
+                Option { text: qsTr("Coordinator"); value: "coordinator" }
+            }
+            Label {
+                visible: kindDrop.selectedValue == "coordinator"
+                text: qsTr("This model plans work across sessions on this machine. Choose its provider and model below.")
+                multiline: true
+                textStyle.fontSize: FontSize.XSmall
+                textStyle.color: Color.create("#a78bfa")
+            }
 
             // Unified: restates which daemon is active.
             Label {
@@ -300,7 +320,7 @@ Sheet {
                              || newSessionSheet.harness == "github-copilot") name = "Copilot";
                     else if (newSessionSheet.harness == "codebuddy"
                              || newSessionSheet.harness == "cbc") name = "CodeBuddy";
-                    else if (a) name = a.agentName;
+                    else if (a) name = newSessionSheet.harness ? a.providerLabel(newSessionSheet.harness) : a.agentName;
                     return qsTr("What should %1 do?").arg(name);
                 }
                 // Inside a ScrollView the parent's height is unbounded, so

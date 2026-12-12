@@ -1054,7 +1054,7 @@ private fun listTitle(session: SessionDto): String {
         val label = attachmentLabel(t)
         return if (folder.isNotEmpty()) "$label · $folder" else label
     }
-    return t
+    return if (session.kind == "coordinator") "Coordinator · $t" else t
 }
 
 private fun listPreview(session: SessionDto, searching: Boolean): String {

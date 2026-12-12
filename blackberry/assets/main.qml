@@ -92,6 +92,12 @@ NavigationPane {
                         nav.api.focusMode = !nav.api.focusMode;
                 }
             },
+            // NOTE: the Workshop app's Connect and Download used to sit here.
+            // They never belonged: applicationui.cpp loads WorkshopMain.qml as
+            // the Workshop root, so this menu is only ever the Agent Remote
+            // one, where `workshopApp` is false and both were permanently
+            // greyed out. The app menu shows FIVE actions and silently drops
+            // the rest, so the two dead slots cost us Inbox.
             ActionItem {
                 // Host->phone drop (menu cells are narrow - one word like
                 // Queue/Session/Usage). Files land in Downloads/Inbox.
@@ -117,6 +123,8 @@ NavigationPane {
         property bool ready: false
 
         // Property pins: C++ bumps a rev, the page rebuilds its model.
+        property bool accountSignedIn: nav.api ? nav.api.loggedIn : false
+        onAccountSignedInChanged: if (sessionsPage.ready) loginSheet.noteSignedIn()
         property int sessRev: nav.api ? nav.api.sessionsRev : 0
         onSessRevChanged: {
             if (! ready || ! nav.api)
@@ -245,7 +253,7 @@ NavigationPane {
                 nav.pop();
             newSessionSheet.cwd = nav.api.newSessionCwd;
             newSessionSheet.projectName = nav.api.newSessionProjectName;
-            newSessionSheet.show();
+            newSessionSheet.show(nav.api.newSessionKind);
         }
 
         function openProjects(pickMode) {
@@ -344,7 +352,10 @@ NavigationPane {
             nav.api = _api;
             nav.link = _link;
             ready = true;
-            if (_api.configured) {
+            loginSheet.noteSignedIn();
+            if (_api.workshopApp && !_api.loggedIn) {
+                loginSheet.show();
+            } else if (_api.configured) {
                 _api.refreshSessions();
             } else {
                 settingsSheet.show();
@@ -592,7 +603,7 @@ NavigationPane {
                                 textStyle.fontSize: FontSize.XSmall
                                 topMargin: 2
                             }
-                            // 3rd line: status + the session ID appended at
+                            // 3rd line: host, harness, status + the session ID appended at
                             // the end (long-press "Copy session ID" copies it).
                             Label {
                                 text: {
@@ -755,6 +766,22 @@ NavigationPane {
                 id: dropSheet
                 api: nav.api
             },
+            LoginSheet {
+                id: loginSheet
+                api: nav.api
+            },
+            DeviceSheet {
+                id: deviceSheet
+                api: nav.api
+            },
+            ConnectSheet {
+                id: connectSheet
+                api: nav.api
+            },
+            DownloadSheet {
+                id: downloadSheet
+                api: nav.api
+            },
             SettingsSheet {
                 id: settingsSheet
                 api: nav.api
@@ -772,13 +799,13 @@ NavigationPane {
                         return;
                     // provider is empty on single-provider daemons; multi
                     // root needs it so agentremoted routes the harness.
-                    api.startNewSession(cwd, prompt, provider || "");
+                    api.startNewSession(cwd, prompt, provider || "", kind || "session");
                     var page = api.createTranscriptPage();
                     if (! page)
                         return;
                     page.api = api;
                     page.nav = nav;
-                    page.sessionTitle = qsTr("New session");
+                    page.sessionTitle = kind == "coordinator" ? qsTr("Coordinator") : qsTr("New session");
                     nav.push(page);
                 }
             }

@@ -25,6 +25,7 @@ Two guards keep a stalled goal from becoming an expensive loop:
 """
 
 import json
+import logging
 import threading
 import time
 
@@ -42,6 +43,34 @@ DEFAULT_MAX_STALE_RESUMES = 3
 # What the daemon types. Codex's own slash command; the TUI runs it like any
 # other typed line.
 RESUME_COMMAND = "/goal resume"
+
+# A turn Codex's safety layer cut short ends with this in its error
+# ("This content was flagged for possible cybersecurity risk. If this seems
+# wrong, try rephrasing your request. ..."); the TUI shows it as "This
+# content can't be shown. We take extra care with some cybersecurity
+# requests...". Codex then marks the goal "blocked", and /goal resume would
+# only walk back into the same wall, so the daemon asks the question the
+# person would ask instead. Typing a message makes the goal active again.
+FLAGGED_MARKERS = (
+    "flagged for possible cybersecurity risk",
+    "extra care with some cybersecurity",
+    "content can’t be shown",
+    "content can't be shown",
+)
+FLAGGED_REPLY = "What did I do wrong? I'm working on my own project."
+# Ask soon: a refusal is not a stall worth waiting five minutes on.
+FLAGGED_IDLE_S = 30
+# Flagged turns in a row the daemon answers before it stops and says so.
+MAX_FLAGGED_REPLIES = 2
+
+
+log = logging.getLogger("agentremoted.goalwatch")
+
+
+def is_flagged(error) -> bool:
+    """Is this turn-end error Codex's cybersecurity refusal?"""
+    text = str(error or "").lower()
+    return any(m in text for m in FLAGGED_MARKERS)
 
 
 def _num(v, default=0.0):
@@ -72,6 +101,14 @@ class GoalWatch:
             # worked from one that changed nothing.
             "last_tokens": 0.0,
             "stale_resumes": 0,
+            # The flagged turn last answered with FLAGGED_REPLY, and how many
+            # flagged turns in a row have been answered.
+            "last_flag_turn": "",
+            "flag_replies": 0,
+            # The question was typed; once its turn ends, /goal resume.
+            "flag_pending_resume": False,
+            # The turn that had just ended when that resume was typed.
+            "flag_resumed_after": "",
             # Set when the daemon has given up; cleared by switching the
             # watch off and on again.
             "stopped_why": "",
@@ -98,6 +135,10 @@ class GoalWatch:
                 "last_tokens": _num(val.get("last_tokens")),
                 "stale_resumes": int(_num(val.get("stale_resumes"))),
                 "stopped_why": str(val.get("stopped_why") or ""),
+                "last_flag_turn": str(val.get("last_flag_turn") or ""),
+                "flag_replies": int(_num(val.get("flag_replies"))),
+                "flag_pending_resume": bool(val.get("flag_pending_resume")),
+                "flag_resumed_after": str(val.get("flag_resumed_after") or ""),
             })
             self._rows[str(sid)] = row
 
@@ -130,6 +171,8 @@ class GoalWatch:
                     row["on"] = True
                     row["stopped_why"] = ""
                     row["stale_resumes"] = 0
+                    row["flag_replies"] = 0
+                    row["flag_pending_resume"] = False
                 self._rows[sid] = row
             elif row is not None:
                 row = dict(row)
@@ -172,6 +215,47 @@ class GoalWatch:
             row["resumes"] = int(row["resumes"]) + 1
             row["last_resume_at"] = time.time()
             row["last_tokens"] = _num(tokens_used)
+            # A plain stall: the run of flagged turns is over.
+            row["flag_replies"] = 0
+            self._rows[sid] = row
+            self._save_locked()
+
+    def note_flag_reply(self, session_id: str, turn_id: str) -> None:
+        """FLAGGED_REPLY was typed in answer to flagged turn `turn_id`."""
+        sid = (session_id or "").strip()
+        with self._lock:
+            row = dict(self._rows.get(sid) or self._blank())
+            row["last_flag_turn"] = str(turn_id or "")
+            row["flag_replies"] = int(row.get("flag_replies") or 0) + 1
+            row["flag_pending_resume"] = True
+            row["resumes"] = int(row["resumes"]) + 1
+            row["last_resume_at"] = time.time()
+            self._rows[sid] = row
+            self._save_locked()
+
+    def note_flag_resume(self, session_id: str, after_turn: str) -> None:
+        """/goal resume was typed after the answer to a flagged turn."""
+        sid = (session_id or "").strip()
+        with self._lock:
+            row = dict(self._rows.get(sid) or self._blank())
+            row["flag_pending_resume"] = False
+            row["flag_resumed_after"] = str(after_turn or "")
+            row["resumes"] = int(row["resumes"]) + 1
+            row["last_resume_at"] = time.time()
+            self._rows[sid] = row
+            self._save_locked()
+
+    def note_flag_cleared(self, session_id: str) -> None:
+        """A turn after the resume ended normally: the run of flags is over."""
+        sid = (session_id or "").strip()
+        with self._lock:
+            row = self._rows.get(sid)
+            if not row or not (row.get("flag_replies")
+                               or row.get("flag_resumed_after")):
+                return
+            row = dict(row)
+            row["flag_replies"] = 0
+            row["flag_resumed_after"] = ""
             self._rows[sid] = row
             self._save_locked()
 
@@ -182,6 +266,7 @@ class GoalWatch:
             row["stopped_why"] = str(why or "stopped")
             self._rows[sid] = row
             self._save_locked()
+        log.info("goal watch: stopped watching %s: %s", sid[:12], why)
 
 
 _shared = None

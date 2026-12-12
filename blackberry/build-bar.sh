@@ -31,6 +31,13 @@ if [[ ! -f "$ENV_SH" ]]; then
 fi
 
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# Cascades QML only parses on the phone; catch syntax/type errors before packaging.
+echo "[build] validating QML against device types"
+python3 "$APP_DIR/tools/check-qml.py" "$APP_DIR"/assets/*.qml || {
+  echo "FATAL: QML validation failed - fix the errors above before delivering a bar" >&2
+  exit 3
+}
 OUTDIR="${OUTDIR:-$(cd "$APP_DIR/.." && pwd)/dist}"
 mkdir -p "$OUTDIR"
 

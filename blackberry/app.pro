@@ -1,5 +1,6 @@
-# One codebase, three artifacts:
-#   qmake VARIANT=unified app.pro  ->  AgentRemote  (Agent Remote)
+# One codebase:
+#   qmake VARIANT=unified app.pro   ->  AgentRemote
+#   qmake VARIANT=workshop app.pro  ->  CyberBerry
 # Branding constants live in src/brand.hpp behind the VARIANT_* define;
 # per-artifact bar-descriptor.xml + icon live under variant/<name>/.
 # The unified variant is the Android app's sibling: profiles for many
@@ -10,6 +11,12 @@ isEmpty(VARIANT): VARIANT = claude
 contains(VARIANT, grok) {
     TARGET = GrokRemote
     DEFINES += VARIANT_GROK
+} else:contains(VARIANT, workshop) {
+    TARGET = CyberBerry
+    DEFINES += VARIANT_WORKSHOP VARIANT_UNIFIED
+    isEmpty(WORKSHOP_SERVER_URL): WORKSHOP_SERVER_URL = https://69.10.41.70:8443
+    !equals(WORKSHOP_SERVER_URL, https://69.10.41.70:8443): error(Workshop origin must match the approved service)
+    DEFINES += WORKSHOP_SERVER_URL=\\\"$${WORKSHOP_SERVER_URL}\\\"
 } else:contains(VARIANT, unified) {
     TARGET = AgentRemote
     DEFINES += VARIANT_UNIFIED
@@ -26,11 +33,13 @@ CONFIG += qt warn_on debug_and_release cascades
 # profile-pairing QR scanner
 LIBS += -lbbdata -lbbsystem -lbb -lbbcascades -lbbcascadespickers \
         -lbbcascadesmultimedia -lbbmultimedia -laudio_manager -lbbdevice \
-        -lbacktrace -lm
+        -lbacktrace -lcrypto -lm
 
 SOURCES += $${PWD}/src/main.cpp \
            $${PWD}/src/applicationui.cpp \
            $${PWD}/src/apiclient.cpp \
+           $${PWD}/src/workshop_device.cpp \
+           $${PWD}/src/workshop.cpp \
            $${PWD}/src/statussocket.cpp \
            $${PWD}/src/statussse.cpp \
            $${PWD}/src/crashguard.cpp \
@@ -38,7 +47,8 @@ SOURCES += $${PWD}/src/main.cpp \
            $${PWD}/src/richpaint.cpp \
            $${PWD}/src/socksproxy.cpp
 
-HEADERS += $${PWD}/src/applicationui.hpp \
+HEADERS += $${PWD}/src/workshop.hpp \
+           $${PWD}/src/applicationui.hpp \
            $${PWD}/src/apiclient.hpp \
            $${PWD}/src/statussocket.hpp \
            $${PWD}/src/statussse.hpp \

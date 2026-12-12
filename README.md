@@ -218,6 +218,65 @@ CLI bills the **API key** — unset the key to stay on Max. Full notes:
   typed lines; the pager shows the pane read-only.
 - Interactive and headless execution modes
 
+## Inline images and coordinator sessions
+
+Daemon **2.30.0**, Android **1.11.0**, and BlackBerry **3.4.1** support these
+features. There are no Images or Coordinate buttons on the main screen.
+
+**Images appear directly in the conversation.** Ask the agent to save its
+screenshot or generated image and include a local Markdown link in the reply,
+for example `![Screenshot](./output/screen.png)`. Tap the image to zoom and
+save; Android can also share the original. Daemon 2.30.1 also preserves Codex
+tool-output images automatically, without requiring Markdown links.
+BlackBerry replaces image blocks
+at their position in the reply with native image views. Clients can also
+preview absolute image links served by older daemons' authenticated file API.
+
+The new daemon snapshots a linked image on first discovery, so the preview
+survives deletion or replacement of its source. For temporary images that
+may disappear before a client opens the reply, publish them immediately:
+
+```bash
+python3 daemon/scripts/attach-image.py ./output/screen.png \
+  --session SESSION_ID --caption "Homepage after the fix"
+```
+
+The helper reads the local daemon token without printing it. Use `--url` and
+`--token-file` for another endpoint. Published images appear under the latest
+assistant reply when one exists. PNG, JPEG, GIF, WebP and BMP are accepted;
+PNG/JPEG work across all clients. Files are limited to 10 MB and 32 megapixels,
+with a 256 MB / 1000 attachment limit per daemon. External HTTP images and SVG
+are not imported. Public session shares do not expose retained images.
+
+**A coordinator is an AI session, with its own provider, model and history.**
+Create it through **New session → Coordinator**, then choose the provider and
+model (the harness default is fine). A project directory is optional: its
+scope is the machine. Normal sessions keep their own models and project
+context; the coordinator can inspect them, delegate instructions and read
+back results through local tools provided by the daemon.
+
+BlackBerry uses a single native coordinator conversation with assignment
+results shown inline. Normal sessions have no coordinator controls. The
+session list labels coordinators **Coordinator**. There is no coordinator
+WebView. The Add flow offers a coordinator before project picking,
+and the session-type chooser can also turn a project session into a new
+coordinator. Web and Android expose the same session type in New session and
+use their native conversation views; their separate assignment panels are
+deferred. iOS and the ESP32 pager keep their existing transcript behavior.
+
+For example, tell the coordinator: “Install the latest existing builds from
+my BlackBerry app sessions on the connected device.” Its model finds the
+relevant sessions, delegates, waits for results and summarizes what succeeded
+or is blocked. Coordinated worker turns run one at a time across the machine's
+requests, waiting for busy sessions. This serializes coordinator work; it does
+not lock device commands issued outside the coordinator. The assignments and
+outcomes are saved on the daemon and continue when the client closes.
+
+These features require the machine-owner profile. Unknown launch outcomes
+after a daemon restart are marked interrupted rather than replaying an
+installation. A completed worker turn alone does not prove installation
+succeeded; the coordinator must read and report its verified outcome.
+
 ## Security
 
 - Every API request (except unauthenticated `/api/ping`) needs the daemon token.
@@ -268,3 +327,9 @@ the daemon version (e.g. `v2.5.3`).
 ## License
 
 Agent Remote is released under the [MIT License](LICENSE).
+
+Image viewers on Web, Android, and BlackBerry use pinch zoom with the whole image fitted at minimum zoom. BlackBerry has a native title bar with Done; zoom uses gestures. Inline downloads show a loading spinner. Close with Escape or a tap on Web, system Back on Android, or Done / the native sheet dismissal gesture on BlackBerry. The ESP32 pager image viewer remains deferred because of its display and input constraints.
+
+Daemon 2.30.3 advertises `caps.attachment_compression`: Web and Android may send gzip request bodies and BlackBerry sends zlib/deflate. Compression is used only when it saves at least 10%; the daemon restores the original file bytes before assembling chunks and applies limits to decoded sizes. Older clients/daemons continue to use uncompressed uploads. ESP32 has no attachment upload UI, so no change is needed there.
+
+Daemon 2.30.4 retains linked raster images from `~/Desktop` as well as project, Public, and temporary folders. This includes Claude screenshot/contact-sheet replies saved outside the project. All image-capable clients receive the same existing attachment metadata; credential paths, byte limits, and image dimension limits still apply.
