@@ -1331,6 +1331,54 @@ def _read_head_lines(path: Path, max_bytes: int):
     return lines
 
 
+def _munged(path: str) -> str:
+    """Claude Code's folder name for a cwd under ~/.claude/projects: every
+    character that is not a letter or a digit becomes '-'."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path or "")
+
+
+_DEMUNGE_TTL = 60.0
+_demunge_cache = {}     # project folder name -> (when, path or "")
+
+
+def _demunged(name: str) -> str:
+    """The folder on this host that a project folder name stands for, or "".
+
+    The name is lossy ('/', '.', ' ' and '-' all read '-'), so it is not
+    taken apart: the tree is walked from the root, following only entries
+    whose own munged name the rest of the name starts with."""
+    now = time.time()
+    hit = _demunge_cache.get(name)
+    if hit and now - hit[0] < _DEMUNGE_TTL:
+        return hit[1]
+    found = ""
+    want = _munged(name)
+    if want.startswith("-"):
+        found = _demunge_walk(os.sep, want[1:], 0)
+    _demunge_cache[name] = (now, found)
+    return found
+
+
+def _demunge_walk(base: str, rest: str, depth: int) -> str:
+    if depth > 32:
+        return ""
+    try:
+        entries = sorted(os.listdir(base))
+    except OSError:
+        return ""
+    for entry in entries:
+        m = _munged(entry)
+        full = os.path.join(base, entry)
+        if rest == m:
+            if os.path.isdir(full):
+                return full
+        elif rest.startswith(m + "-") and os.path.isdir(full):
+            got = _demunge_walk(full, rest[len(m) + 1:], depth + 1)
+            if got:
+                return got
+    return ""
+
+
 def _read_tail_lines(path: Path, max_bytes: int):
     size = path.stat().st_size
     with open(path, "rb") as f:
@@ -1828,11 +1876,61 @@ class ClaudeStore:
         """Recover the real cwd from any transcript line (the directory
         name munging is lossy, so read it from the data)."""
         newest = max(files, key=lambda f: f.stat().st_mtime)
-        for line in _read_head_lines(newest, _HEAD_BYTES):
+        head = _read_head_lines(newest, _HEAD_BYTES)
+        for line in head:
             obj = self._rec(_safe_json(line))
             if obj and obj.get("cwd"):
-                return obj["cwd"]
+                return self._local_cwd(
+                    entry.name, obj["cwd"],
+                    lambda: list(reversed(_read_tail_lines(newest, _TAIL_BYTES))) + head)[0]
         return ""
+
+    def _local_cwd(self, project: str, cwd: str, lines):
+        """The folder a session belongs to on *this* host, and its branch.
+
+        A transcript opens with the folder its session was started in, and
+        that is the session's folder for as long as it stays on the machine
+        it was started on. Carried to another one (a session begun on a Mac
+        and continued on a Linux box), it still opens with the first
+        machine's path, which is nowhere here: the row named a folder that
+        does not exist, and a terminal started "in" it came up in the home
+        folder instead, so the agent worked in the wrong place.
+
+        Claude files a session under its launch folder's name, so when the
+        opening path is not on this host the session's folder is the one
+        its project folder stands for: a path the transcript itself went on
+        to record there, else the folder found by that name on disk. Failing
+        both, the most recent folder the transcript names that exists.
+
+        Returns ``(cwd, branch)``. ``branch`` is None when the opening
+        folder stands (the caller keeps the branch it read); otherwise it
+        is the branch the transcript last recorded in the chosen folder,
+        "" when it recorded none: the first machine's branch says nothing
+        about a folder here. ``lines`` is called only on this path, newest
+        lines first."""
+        if not cwd or os.path.isdir(cwd):
+            return cwd, None
+        seen = {}       # folder -> the branch of its newest line; in order
+        try:
+            for line in lines():
+                obj = self._rec(_safe_json(line))
+                c = obj.get("cwd") if obj else None
+                if isinstance(c, str) and c and c not in seen:
+                    b = obj.get("gitBranch")
+                    seen[c] = b if isinstance(b, str) else ""
+        except OSError:
+            pass
+        want = _munged(project)
+        for c in seen:
+            if _munged(c) == want and os.path.isdir(c):
+                return c, seen[c]
+        found = _demunged(project)
+        if found:
+            return found, seen.get(found, "")
+        for c in seen:
+            if os.path.isdir(c):
+                return c, seen[c]
+        return cwd, None
 
     def _session_summary(self, path: Path, *, light: bool = False) -> dict:
         """Build a session list row.
@@ -1881,6 +1979,11 @@ class ClaudeStore:
                     first_user_text = t
         if not first_user_text and first_attach_only:
             first_user_text = first_attach_only
+        # Where the session lives here, when it was started on another host.
+        cwd, local_branch = self._local_cwd(
+            path.parent.name, cwd, lambda: list(reversed(tail)) + head)
+        if local_branch is not None:
+            git_branch = local_branch
 
         last_ts = ""
         last_role = ""

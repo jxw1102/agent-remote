@@ -19,6 +19,22 @@ Bump `agentremoted/__init__.py` → `__version__` **once per shippable change**
 intermediate edit in a single feature. `/api/ping` reports the version so you
 can see whether a host picked up a deploy.
 
+**2.32.2** A session carried here from another host has a folder that
+exists. A transcript opens with the folder its session was started in, and
+a session begun on a Mac and continued on a Linux box still opens with the
+Mac's path. The daemon handed that out as the session's folder: the row
+named a folder that is not on the host, a `!` command answered "cwd not
+found", Changes had nothing to measure, and a terminal started "in" it
+came up in the home folder, so the agent's shell kept being reset there.
+When the opening folder is not on this host, the session's folder is the
+one it is filed under (Claude files a session under its launch folder's
+name, which is also where its project memory is): a path the transcript
+recorded there, else the folder that name stands for on disk; failing
+both, the most recent folder it names that exists. Its branch is the one
+last recorded in that folder, not the first machine's. Sessions started on
+this host are unchanged, and a terminal already running keeps the folder
+it was started in until it is restarted. Daemon only.
+
 **2.32.0** A session can be force stopped on its host from a client.
 `POST /api/sessions/<id>/reset` stops the session's running turn, closes
 the daemon's terminal for it (a dead pane too), and stops Claude's own
