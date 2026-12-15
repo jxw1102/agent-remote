@@ -1119,7 +1119,7 @@ function applyRemoteStates(ping) {
   return changed;
 }
 
-async function pingProfile(profile) {
+async function pingProfile(profile, { updateComposer = true } = {}) {
   try {
     const ping = await call(profile, "/api/ping", { timeout: 10000 });
     if (applyRemotePalettes(ping)) {
@@ -1179,7 +1179,7 @@ async function pingProfile(profile) {
     store.save();
     syncShareButton();
     // Models, efforts and capabilities may have just arrived or changed.
-    if (state.open && state.open.profileId === profile.id) { syncComposer(); syncChangesButton(); }
+    if (updateComposer && state.open && state.open.profileId === profile.id) { syncComposer(); syncChangesButton(); }
     return true;
   } catch {
     return false;
@@ -4495,12 +4495,14 @@ const pop = {
   anchor: null,
   items: [],         // slash: the commands on offer
   index: 0,          // slash: highlighted row
+  generation: 0,
   dismissed: null,   // slash: the text Escape was pressed on
 };
 let chipSig = "";
 
 function closePop({ refocus = false } = {}) {
   const box = $("composer-pop");
+  pop.generation++;
   const anchor = pop.anchor;
   if (pop.kind === "chip" && anchor) anchor.setAttribute("aria-expanded", "false");
   pop.kind = null;
@@ -4541,7 +4543,7 @@ function renderChips({ force = false } = {}) {
     b.appendChild(el("span", "cchip-v", c.display(c.current) || "default"));
     const what = `${c.label}: ${c.display(c.current) || "default"}`;
     b.title = what;
-    if (c.values.length < 2) {
+    if (c.values.length < 2 && !["model", "effort"].includes(c.key)) {
       // Nothing to choose, but still worth seeing what the turn will use.
       b.disabled = true;
       b.setAttribute("aria-label", what);
@@ -4558,7 +4560,7 @@ function renderChips({ force = false } = {}) {
   });
 }
 
-function openChipMenu(key, anchor) {
+function openChipMenu(key, anchor, { refresh = true } = {}) {
   const choice = turnChoices().find((c) => c.key === key);
   const ctx = turnContext();
   if (!choice || !ctx) return;
@@ -4599,6 +4601,34 @@ function openChipMenu(key, anchor) {
   anchor.setAttribute("aria-expanded", "true");
   placePop(anchor);
   (current || box.querySelector(".pop-opt"))?.focus();
+  if (refresh) refreshOpenChipCatalogue(key, anchor, ctx, choice.values);
+}
+
+// A fresh catalogue must not repaint the composer: that replaces the menu's
+// anchor and closes it. Keep cached choices usable while the request runs.
+const catalogueRequests = new Map();
+function refreshCatalogue(profile) {
+  if (catalogueRequests.has(profile.id)) return catalogueRequests.get(profile.id);
+  const request = pingProfile(profile, { updateComposer: false })
+    .finally(() => catalogueRequests.delete(profile.id));
+  catalogueRequests.set(profile.id, request);
+  return request;
+}
+
+async function refreshOpenChipCatalogue(key, anchor, ctx, previous) {
+  if (!["model", "effort"].includes(key)) return;
+  const generation = pop.generation;
+  const sessionId = state.open?.sessionId;
+  const ok = await refreshCatalogue(ctx.profile);
+  const now = turnContext();
+  if (!ok || pop.kind !== "chip" || pop.key !== key || pop.anchor !== anchor
+      || pop.generation !== generation || !anchor.isConnected
+      || !now || now.profile.id !== ctx.profile.id || now.harness !== ctx.harness
+      || state.open?.sessionId !== sessionId) return;
+  const next = turnChoices().find(c => c.key === key);
+  if (!next) { closePop(); return; }
+  if (JSON.stringify(next.values) !== JSON.stringify(previous))
+    openChipMenu(key, anchor, { refresh: false });
 }
 
 /** Arrow keys inside a chip's menu; Escape hands focus back to the chip. */
@@ -6053,6 +6083,10 @@ function openNewSession() {
   // /api/projects reply — rebuilding the inputs. Without this, picking a
   // model threw away a half-written first message, and a slow project list
   // wiped whatever was typed while it loaded.
+  let submitting = false;
+  const error = el("div", "help");
+  error.setAttribute("role", "alert");
+  error.style.color = "var(--danger)";
   let draftCwd = "";
   let draftPrompt = "";
   let sessionKind = "session";
@@ -6068,6 +6102,7 @@ function openNewSession() {
   // clearCwd: switching daemon host — the old path belongs to the old
   // machine, so it goes; the first message is the user's own words and stays.
   const render = ({ clearCwd = false } = {}) => {
+    if (submitting) return;
     keepDraft();
     if (clearCwd) draftCwd = "";
     // Form chrome (Execution / Model / Effort / Start) follows the selected harness.
@@ -6273,16 +6308,23 @@ function openNewSession() {
       actions: [
         { label: "Cancel", close: true },
         {
-          label: "Start", primary: true, close: true, run: async () => {
+          label: "Start", primary: true, close: false, run: async (button) => {
             const f = $("modal-body")._new;
             const cwd = f.cwd.value.trim();
             const prompt = f.prompt.value.trim();
             const h = f.harness();
             const p = f.picked();
-            if (!prompt || (sessionKind !== "coordinator" && requiresCwd(p, h) && !cwd)) {
-              toast("A prompt" + (requiresCwd(p, h) ? " and a project folder are" : " is") + " required");
+            const missingFolder = sessionKind !== "coordinator" && requiresCwd(p, h) && !cwd;
+            if (!prompt || missingFolder) {
+              error.textContent = !prompt ? "Enter a first message." : "Choose or enter a project folder.";
+              (!prompt ? f.prompt : f.cwd).focus();
               return;
             }
+            error.textContent = "";
+            submitting = true;
+            button.textContent = "Starting…";
+            const fields = Array.from($("modal-body").querySelectorAll("input:enabled, textarea:enabled, button:enabled"));
+            fields.forEach(field => { field.disabled = true; });
             try {
               const body = {
                 cwd, prompt, kind: picked.coordinatorSessions ? sessionKind : "session",
@@ -6298,19 +6340,27 @@ function openNewSession() {
                 method: "POST",
                 body,
               });
+              if (!res || !res.job_id) throw new Error("No job ID returned. Check Jobs before retrying.");
+              if (stillOpen()) closeModal();
               toast(`Started on ${providerOf(h).label} — it appears as the daemon names it`);
               // The session id only exists once the daemon reports it; the
               // status stream will surface the row within a second or two.
               setTimeout(refreshSessions, 1500);
               setTimeout(refreshSessions, 6000);
-              if (res && res.job_id) pendingNewJob(p, res.job_id, prompt);
+              pendingNewJob(p, res.job_id, prompt);
             } catch (e) {
-              toast(e.message);
+              if (stillOpen()) error.textContent = e.message;
+              else toast(e.message);
+            } finally {
+              submitting = false;
+              fields.forEach(field => { field.disabled = false; });
+              button.textContent = "Start";
             }
           },
         },
       ],
     });
+    m.foot.prepend(error);
     return m;
   };
 
@@ -6324,6 +6374,9 @@ function openNewSession() {
     // Which host we asked — a second daemon click while this is in flight
     // must not paint the old machine's folders under the new selection.
     const forId = picked.id;
+    refreshCatalogue(picked).then(ok => {
+      if (ok && forId === picked.id && stillOpen()) render();
+    });
     try {
       const data = await call(picked, "/api/projects", { timeout: 20000 });
       if (forId !== picked.id || !stillOpen()) return;

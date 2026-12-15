@@ -218,6 +218,12 @@ CLI bills the **API key** — unset the key to stay on Max. Full notes:
   typed lines; the pager shows the pane read-only.
 - Interactive and headless execution modes
 
+Model and effort catalogues refresh from the daemon when you open their
+pickers on web and Android, or the options sheet on BlackBerry. New-session
+forms also refresh their daemon catalogues. Cached choices remain usable
+when the host is offline, and refreshing never changes a session's selected
+model. The ESP32 pager has no model picker and keeps its existing behavior.
+
 ## Inline images and coordinator sessions
 
 Daemon **2.30.0**, Android **1.11.0**, and BlackBerry **3.4.1** support these

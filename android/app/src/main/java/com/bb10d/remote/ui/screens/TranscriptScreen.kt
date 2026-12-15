@@ -602,6 +602,7 @@ private fun TranscriptScreenBody(
                     perSession = it.caps.sessionOptions && ref.sessionId.isNotEmpty(),
                     onModel = vm::setModel,
                     onEffort = vm::setEffort,
+                    onRefreshCatalogues = vm::refreshCatalogues,
                 )
             }
             AttachmentChips(

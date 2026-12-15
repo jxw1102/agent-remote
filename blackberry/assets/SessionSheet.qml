@@ -38,12 +38,17 @@ Sheet {
             dd.selectedIndex = sel;
     }
 
-    function show() {
-        ready = false;
-        if (sessionSheet.api) {
-            var pm = "" + sessionSheet.api.permissionMode;
-            interToggle.checked = (pm == "interactive");
+    property bool catalogueOpen: false
+    property int cataloguePing: api ? api.pingState : 0
+    onCataloguePingChanged: {
+        if (catalogueOpen && cataloguePing == 2) refreshCatalogues(true);
+    }
+    onClosed: catalogueOpen = false
 
+    function refreshCatalogues(preserveSelection) {
+        if (!sessionSheet.api) return;
+        var wasReady = ready;
+        ready = false;
             // Prefer the OPEN session's harness catalogues (provider_details),
             // not the multi-host root union — that made Claude sessions show
             // Grok effort pickers.
@@ -56,7 +61,8 @@ Sheet {
             // it last ran on, else the app-wide override. A session can run
             // on a model the harness no longer lists, so add it rather than
             // silently showing the list's first entry instead.
-            var mo = "" + (sessionSheet.api.sessionModelEffective || "");
+            var mo = "" + (preserveSelection && modelDrop.selectedValue
+                             ? modelDrop.selectedValue : (sessionSheet.api.sessionModelEffective || ""));
             if (mo == "")
                 mo = "default";
             if (mo != "default" && models.indexOf(mo) < 0)
@@ -66,9 +72,21 @@ Sheet {
             var efforts = sessionSheet.api.sessionEfforts;
             if (! efforts)
                 efforts = [];
-            var eo = sessionSheet.api.effortOverride;
+            var eo = preserveSelection && effortDrop.selectedValue
+                    ? effortDrop.selectedValue : sessionSheet.api.effortOverride;
             if (efforts.length > 0)
                 fillDropdown(effortDrop, efforts, eo == "" ? "default" : eo);
+
+        ready = wasReady;
+    }
+
+    function show() {
+        ready = false;
+        if (sessionSheet.api) {
+            var pm = "" + sessionSheet.api.permissionMode;
+            interToggle.checked = (pm == "interactive");
+
+            refreshCatalogues(false);
 
             goalToggle.checked = sessionSheet.api.goalWatching;
             sessionSheet.api.fetchGoal();
@@ -77,7 +95,9 @@ Sheet {
             processToggle.checked = sessionSheet.api.processView;
         }
         ready = true;
+        catalogueOpen = true;
         open();
+        if (sessionSheet.api) sessionSheet.api.ping();
     }
 
     Page {

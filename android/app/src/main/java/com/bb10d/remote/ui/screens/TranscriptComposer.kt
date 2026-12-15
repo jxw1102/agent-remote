@@ -270,6 +270,7 @@ internal fun TurnChips(
     perSession: Boolean,
     onModel: (String) -> Unit,
     onEffort: (String) -> Unit,
+    onRefreshCatalogues: () -> Unit,
 ) {
     // Nothing to offer: no divider and no empty strip above the message box.
     if (!hasTurnChips(profile, harness)) return
@@ -301,6 +302,7 @@ internal fun TurnChips(
                     selected = model.ifBlank { models.first() },
                     footer = scope,
                     onSelect = onModel,
+                    onOpen = onRefreshCatalogues,
                 )
             }
             if (caps.canSetEffortFor(harness) && efforts.isNotEmpty()) {
@@ -310,6 +312,7 @@ internal fun TurnChips(
                     selected = effort.ifBlank { efforts.first() },
                     footer = scope,
                     onSelect = onEffort,
+                    onOpen = onRefreshCatalogues,
                 )
             }
         }
@@ -325,10 +328,11 @@ internal fun TurnChip(
     onSelect: (String) -> Unit,
     display: (String) -> String = { it },
     hint: (String) -> String = { "" },
+    onOpen: (() -> Unit)? = null,
 ) {
     val pal = palette
     var open by remember { mutableStateOf(false) }
-    val canChange = options.size > 1
+    val canChange = options.size > 1 || onOpen != null
     val shown = display(selected).ifBlank { "default" }
     Box {
         Row(
@@ -341,7 +345,7 @@ internal fun TurnChip(
                     if (canChange) Modifier.clickable(
                         role = Role.DropdownList,
                         onClickLabel = "change",
-                    ) { open = true } else Modifier,
+                    ) { open = true; onOpen?.invoke() } else Modifier,
                 )
                 .semantics(mergeDescendants = true) {
                     contentDescription = "$label: $shown"

@@ -1337,6 +1337,11 @@ class TranscriptViewModel(
         }
     }
 
+    fun refreshCatalogues() {
+        val profile = repo.profile(_ref.value.profileId) ?: return
+        viewModelScope.launch { repo.pingProfile(profile) }
+    }
+
     fun refresh() {
         loadSession()
         loadTail(keepLive = true)

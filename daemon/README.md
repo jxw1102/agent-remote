@@ -19,6 +19,11 @@ Bump `agentremoted/__init__.py` → `__version__` **once per shippable change**
 intermediate edit in a single feature. `/api/ping` reports the version so you
 can see whether a host picked up a deploy.
 
+**2.31.1** The web client keeps the New session form open and preserves the
+draft if validation or submission fails. Web, Android and BlackBerry refresh
+model and reasoning effort choices from the daemon when the picker opens.
+The API is unchanged.
+
 **2.31.0** Named Claude Code wrapper instances. One daemon can offer Claude,
 GLM and other wrappers side by side, with separate session trees, terminal
 registries, job persistence and model catalogues. `/api/ping` advertises each

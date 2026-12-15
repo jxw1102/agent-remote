@@ -17,6 +17,19 @@ Sheet {
 
     peekEnabled: false
 
+    property bool catalogueOpen: false
+    property int cataloguePing: api ? api.pingState : 0
+    onCataloguePingChanged: {
+        if (catalogueOpen && cataloguePing == 2) {
+            var wasReady = ready;
+            ready = false;
+            rebuildHarnessChips();
+            rebuildModelDropdown();
+            ready = wasReady;
+        }
+    }
+    onClosed: catalogueOpen = false
+
     // Set cwd/projectName first, then call show(). The picked project's
     // path prefills the editable working-directory field.
     function show(kind) {
@@ -30,7 +43,9 @@ Sheet {
         rebuildHarnessChips();
         rebuildModelDropdown();
         ready = true;
+        catalogueOpen = true;
         open();
+        if (newSessionSheet.api) newSessionSheet.api.ping();
     }
 
     // Fill a DropDown from a string list, selecting `current`. Mirrors
